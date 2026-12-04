@@ -1,0 +1,7 @@
+__pycache__/
+*.pyc
+venv/
+.venv/
+submission.zip
+*.pgn
+.DS_Store

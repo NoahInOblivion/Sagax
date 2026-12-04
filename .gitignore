@@ -1,0 +1,21 @@
+# Virtual environments & Python caches
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*$py.class
+
+# Local Stockfish binaries (never committed or submitted)
+.bin/
+
+# Generated datasets, build archives & game logs
+*.zip
+*.npz
+*.pgn
+*.log
+tools/tuned_weights*.json
+
+# OS / Editor
+.DS_Store
+.vscode/
+.idea/
