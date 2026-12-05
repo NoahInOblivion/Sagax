@@ -11,12 +11,18 @@ Sagax/
 ├── sagax/
 │   ├── bot.py             # Official single-file submission (<= 100 KB)
 │   └── README.md          # Competition submission README
+├── web/                   # Multi-user Crowd-Test Arena (SQLite leaderboard + SVG board)
+│   ├── app.py             # Multi-session server, ranked scoring & passcode auth
+│   ├── db.py              # WAL SQLite leaderboard store
+│   ├── engine_pool.py     # Bounded BotProcess worker pool
+│   └── static/            # Tournament-dark frontend (HTML/CSS/JS + SVG pieces)
 ├── tools/
-│   ├── play_ui.py         # Local interactive Web UI (http://127.0.0.1:8765)
-│   ├── gauntlet.py        # Paired Chess960 A/B & Stockfish benchmark harness
+│   ├── play_ui.py         # Single-player local UI (supports level1/level2/Stockfish)
+│   ├── gauntlet.py        # Paired Chess960 A/B & Stockfish benchmark runner
 │   ├── coach_eval.py      # Offline Stockfish blunder & phase-loss diagnostics
 │   └── texel_tune.py      # Offline Stockfish-guided Texel evaluation tuner
 ├── starter-kit/           # Official arena referee, validate.py, make_submission.py, house bots
+├── docs/DEPLOY.md         # Cloudflare Tunnel & Render publishing guide
 └── requirements.txt       # Arena runtime dependencies (chess==1.11.2, numpy==2.4.4)
 ```
 
@@ -33,7 +39,13 @@ pip install -r requirements.txt
 
 *(Optional, for Stockfish sparring/tuning only)*: install `stockfish` via your package manager or place the binary in `.bin/stockfish/` and set `STOCKFISH_PATH`.
 
-### 2. Play Against Sagax (Web UI)
+### 2. Crowd-Test Arena (Multi-User + Leaderboard)
+```bash
+python web/app.py --host 127.0.0.1 --port 8000 --workers 2
+# Open http://127.0.0.1:8000 (see docs/DEPLOY.md to publish via Cloudflare Tunnel)
+```
+
+### 3. Single-Player Local UI (`tools/play_ui.py`)
 ```bash
 python tools/play_ui.py
 # Open http://127.0.0.1:8765
@@ -45,13 +57,13 @@ cd starter-kit
 python play_local.py --me ../sagax --vs human
 ```
 
-### 3. Run Benchmarks (`gauntlet.py`)
+### 4. Run Benchmarks (`gauntlet.py`)
 ```bash
 python tools/gauntlet.py --bot-a sagax --bot-b level2 --pairs 5 --time 0.25
 python tools/gauntlet.py --bot-a sagax --bot-b stockfish1500 --pairs 5 --time 0.25
 ```
 
-### 4. Validate & Build Submission (`sagax.zip`)
+### 5. Validate & Build Submission (`sagax.zip`)
 ```bash
 cd starter-kit
 python make_submission.py ../sagax
