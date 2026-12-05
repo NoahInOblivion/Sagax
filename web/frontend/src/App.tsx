@@ -3,9 +3,43 @@ import { authPlayer, getLeaderboard, playMove, resignGame, startNewGame, undoMov
 import { ChessBoard } from "./components/ChessBoard";
 import { LeaderboardPanel } from "./components/LeaderboardPanel";
 import { PieceIcon } from "./components/Pieces";
-import type { AuthSession, GameState, LeaderboardData, LegalMove } from "./types";
+import type { AuthSession, GameState, LeaderboardData, LegalMove, PieceCode } from "./types";
 
 const STORAGE_KEY = "sagax_arena_auth_v1";
+const MIN_BOT_DELAY_MS = 480;
+
+function applyOptimisticMove(prev: GameState, mv: LegalMove): GameState {
+  const pieces: Record<string, PieceCode> = { ...prev.pieces };
+  const moving = pieces[mv.from];
+  if (moving) {
+    if (mv.is_castling) {
+      const rank = mv.from[1];
+      const kingside = mv.to[0] > mv.from[0];
+      const kingDest = `${kingside ? "g" : "c"}${rank}`;
+      const rookDest = `${kingside ? "f" : "d"}${rank}`;
+      const rookCode = `${moving[0]}R` as PieceCode;
+      delete pieces[mv.from];
+      delete pieces[mv.to];
+      pieces[kingDest] = moving;
+      pieces[rookDest] = rookCode;
+    } else {
+      if (moving[1] === "P" && mv.from[0] !== mv.to[0] && !pieces[mv.to]) {
+        delete pieces[`${mv.to[0]}${mv.from[1]}`];
+      }
+      delete pieces[mv.from];
+      pieces[mv.to] = mv.promo ? (`${moving[0]}${mv.promo.toUpperCase()}` as PieceCode) : moving;
+    }
+  }
+  return {
+    ...prev,
+    pieces,
+    turn: prev.turn === "white" ? "black" : "white",
+    last_move: [mv.from, mv.to],
+    check_square: null,
+    legal_moves: [],
+    history: [...prev.history, mv.san],
+  };
+}
 
 function loadStoredAuth(): AuthSession | null {
   try {
@@ -165,15 +199,30 @@ export const App: React.FC = () => {
     if (!game || busy) return;
     setErrorMsg("");
     disarmResign();
+    const prevSnapshot = game;
+    setGame(applyOptimisticMove(game, mv));
     playTap(mv.is_capture);
     setBusy(true);
-    const res = await playMove(game.game_id, mv.uci);
-    setBusy(false);
+
+    const t0 = performance.now();
+    const res = await playMove(prevSnapshot.game_id, mv.uci);
     if (!res.ok) {
+      setBusy(false);
+      setGame(prevSnapshot);
       setErrorMsg(res.data.error || "Move rejected.");
       return;
     }
-    playTap(false);
+
+    const botReplied = res.data.history.length > prevSnapshot.history.length + 1;
+    if (botReplied) {
+      const remaining = Math.max(0, MIN_BOT_DELAY_MS - (performance.now() - t0));
+      if (remaining > 0) {
+        await new Promise((resolve) => window.setTimeout(resolve, remaining));
+      }
+      playTap(false);
+    }
+
+    setBusy(false);
     setGame(res.data);
     if (res.data.leaderboard) setLeaderboard(res.data.leaderboard);
   };
