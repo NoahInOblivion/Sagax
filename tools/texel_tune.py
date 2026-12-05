@@ -78,10 +78,32 @@ for _s1 in range(64):
 #   35:     Doubled / connected rooks on open or same file/rank
 #   36:     King tropism pressure (enemy Q/R proximity <= 3 to own king, positive = good for White)
 #   37:     Passer king support (enemy_king_dist - own_king_dist for rank>=4 passers)
-#   38..229: Symmetric 4x8 PSTs for P, N, B, R, Q, K (6 * 32 = 192)
-N_SCALARS = 38
+#   38:     Loose/hanging piece threats (enemy N/B/R/Q attacked and not defended by enemy pawn)
+#   39:     Trapped/cramped pieces (N/B/R with safe mobility <= 1)
+#   40:     Pawn phalanx (horizontally connected pawns)
+#   41:     Blocked unmoved central pawns (d2/e2 blocked by own piece, sym Black)
+#   42:     Safe central space (c/d/e/f ranks 2-4 vs 5-7 not attacked by enemy pawns)
+#   43:     Knight pawn-count scaling ((total_pawns - 10) * (wn - bn))
+#   44:     King-zone pawn wedge (enemy pawn wedged at rank 6/7 next to castled king)
+#   45:     Blockaded passed pawn (rank >= 3 passer immediately blocked ahead)
+#   46..237: Symmetric 4x8 PSTs for P, N, B, R, Q, K (6 * 32 = 192)
+N_SCALARS = 46
 N_PST = 6 * 32
-N_FEATS = N_SCALARS + N_PST  # 230 MG + 230 EG = 460 parameters
+N_FEATS = N_SCALARS + N_PST  # 238 MG + 238 EG = 476 parameters
+
+_CENTER_FILES = chess.BB_FILE_C | chess.BB_FILE_D | chess.BB_FILE_E | chess.BB_FILE_F
+_W_SPACE_MASK = (chess.BB_RANK_2 | chess.BB_RANK_3 | chess.BB_RANK_4) & _CENTER_FILES
+_B_SPACE_MASK = (chess.BB_RANK_5 | chess.BB_RANK_6 | chess.BB_RANK_7) & _CENTER_FILES
+
+WEDGE_MASKS = [[0] * 64, [0] * 64]
+for _sq in range(64):
+    _f = _sq & 7
+    _r = _sq >> 3
+    _files = FILE_MASKS[_f] | ADJ_FILE_MASKS[_f]
+    if _r <= 1:
+        WEDGE_MASKS[1][_sq] = _files & (chess.BB_RANK_2 | chess.BB_RANK_3)
+    if _r >= 6:
+        WEDGE_MASKS[0][_sq] = _files & (chess.BB_RANK_6 | chess.BB_RANK_7)
 
 
 def _sym_pst_idx(pt: int, color: bool, sq: int) -> int:
@@ -120,8 +142,24 @@ def extract_features(board: chess.Board) -> tuple[np.ndarray, int]:
     # --- Pawns & Pawn Threats ---
     w_pawn_att = (((w_pawns << 7) & ~chess.BB_FILE_H) | ((w_pawns << 9) & ~chess.BB_FILE_A)) & chess.BB_ALL
     b_pawn_att = ((b_pawns >> 7) & ~chess.BB_FILE_A) | ((b_pawns >> 9) & ~chess.BB_FILE_H)
+    w_all_att = w_pawn_att
+    b_all_att = b_pawn_att
     vec[25] += (w_pawn_att & (b_occ ^ b_pawns ^ bk_bb)).bit_count()
     vec[25] -= (b_pawn_att & (w_occ ^ w_pawns ^ wk_bb)).bit_count()
+    vec[40] += ((w_pawns << 1) & ~chess.BB_FILE_A & w_pawns).bit_count()
+    vec[40] -= ((b_pawns << 1) & ~chess.BB_FILE_A & b_pawns).bit_count()
+    if (w_pawns & chess.BB_D2) and (w_occ & chess.BB_D3):
+        vec[41] += 1.0
+    if (w_pawns & chess.BB_E2) and (w_occ & chess.BB_E3):
+        vec[41] += 1.0
+    if (b_pawns & chess.BB_D7) and (b_occ & chess.BB_D6):
+        vec[41] -= 1.0
+    if (b_pawns & chess.BB_E7) and (b_occ & chess.BB_E6):
+        vec[41] -= 1.0
+    vec[42] += (_W_SPACE_MASK & ~w_pawns & ~b_pawn_att).bit_count()
+    vec[42] -= (_B_SPACE_MASK & ~b_pawns & ~w_pawn_att).bit_count()
+    vec[44] += (w_pawns & WEDGE_MASKS[0][bk_sq]).bit_count()
+    vec[44] -= (b_pawns & WEDGE_MASKS[1][wk_sq]).bit_count()
 
     wp = w_pawns
     while wp:
@@ -137,6 +175,8 @@ def extract_features(board: chess.Board) -> tuple[np.ndarray, int]:
                 vec[6 + (r - 1)] += 1.0
             if not (chess.BB_FILES[f] & occ & ~((1 << (sq + 1)) - 1)):
                 vec[12] += 1.0
+            elif r >= 3 and ((occ >> (sq + 8)) & 1):
+                vec[45] += 1.0
             if r >= 4:
                 vec[37] += (CHEBY_DIST[sq][bk_sq] - CHEBY_DIST[sq][wk_sq])
         if not (ADJ_FILE_MASKS[f] & w_pawns):
@@ -160,6 +200,8 @@ def extract_features(board: chess.Board) -> tuple[np.ndarray, int]:
                 vec[6 + (r - 1)] -= 1.0
             if not (chess.BB_FILES[f] & occ & ((1 << sq) - 1)):
                 vec[12] -= 1.0
+            elif r >= 3 and ((occ >> (sq - 8)) & 1):
+                vec[45] -= 1.0
             if r >= 4:
                 vec[37] -= (CHEBY_DIST[sq][wk_sq] - CHEBY_DIST[sq][bk_sq])
         if not (ADJ_FILE_MASKS[f] & b_pawns):
@@ -175,7 +217,9 @@ def extract_features(board: chess.Board) -> tuple[np.ndarray, int]:
     b_q_att = False
 
     # --- Knights ---
-    wn = knights & w_occ
+    wn_all = knights & w_occ
+    wn_cnt = wn_all.bit_count()
+    wn = wn_all
     while wn:
         lsb = wn & -wn
         sq = lsb.bit_length() - 1
@@ -184,7 +228,11 @@ def extract_features(board: chess.Board) -> tuple[np.ndarray, int]:
         vec[1] += 1.0
         vec[_sym_pst_idx(2, True, sq)] += 1.0
         att = chess.BB_KNIGHT_ATTACKS[sq]
-        vec[16] += (att & ~w_occ & ~b_pawn_att).bit_count() - 4
+        w_all_att |= att
+        mob = (att & ~w_occ & ~b_pawn_att).bit_count()
+        vec[16] += mob - 4
+        if mob <= 1:
+            vec[39] += 1.0
         vec[34] += (att & b_majors).bit_count()
         if (sq >> 3) >= 3 and not (OUTPOST_MASKS[1][sq] & b_pawns) and (chess.BB_PAWN_ATTACKS[chess.BLACK][sq] & w_pawns):
             vec[17] += 1.0
@@ -192,7 +240,9 @@ def extract_features(board: chess.Board) -> tuple[np.ndarray, int]:
             w_att_units += 2
             w_att_cnt += 1
 
-    bn = knights & b_occ
+    bn_all = knights & b_occ
+    bn_cnt = bn_all.bit_count()
+    bn = bn_all
     while bn:
         lsb = bn & -bn
         sq = lsb.bit_length() - 1
@@ -201,13 +251,19 @@ def extract_features(board: chess.Board) -> tuple[np.ndarray, int]:
         vec[1] -= 1.0
         vec[_sym_pst_idx(2, False, sq)] -= 1.0
         att = chess.BB_KNIGHT_ATTACKS[sq]
-        vec[16] -= (att & ~b_occ & ~w_pawn_att).bit_count() - 4
+        b_all_att |= att
+        mob = (att & ~b_occ & ~w_pawn_att).bit_count()
+        vec[16] -= mob - 4
+        if mob <= 1:
+            vec[39] -= 1.0
         vec[34] -= (att & w_majors).bit_count()
         if (sq >> 3) <= 4 and not (OUTPOST_MASKS[0][sq] & w_pawns) and (chess.BB_PAWN_ATTACKS[chess.WHITE][sq] & b_pawns):
             vec[17] -= 1.0
         if att & w_kzone:
             b_att_units += 2
             b_att_cnt += 1
+
+    vec[43] = (pawns.bit_count() - 10) * (wn_cnt - bn_cnt)
 
     # --- Bishops ---
     wb = bishops & w_occ
@@ -221,7 +277,11 @@ def extract_features(board: chess.Board) -> tuple[np.ndarray, int]:
         vec[2] += 1.0
         vec[_sym_pst_idx(3, True, sq)] += 1.0
         att = chess.BB_DIAG_ATTACKS[sq][occ & chess.BB_DIAG_MASKS[sq]]
-        vec[18] += (att & ~w_occ & ~b_pawn_att).bit_count() - 6
+        w_all_att |= att
+        mob = (att & ~w_occ & ~b_pawn_att).bit_count()
+        vec[18] += mob - 6
+        if mob <= 1:
+            vec[39] += 1.0
         vec[34] += (att & b_majors).bit_count()
         sq_mask = chess.BB_LIGHT_SQUARES if (lsb & chess.BB_LIGHT_SQUARES) else chess.BB_DARK_SQUARES
         vec[19] += (w_pawns & sq_mask).bit_count()
@@ -240,7 +300,11 @@ def extract_features(board: chess.Board) -> tuple[np.ndarray, int]:
         vec[2] -= 1.0
         vec[_sym_pst_idx(3, False, sq)] -= 1.0
         att = chess.BB_DIAG_ATTACKS[sq][occ & chess.BB_DIAG_MASKS[sq]]
-        vec[18] -= (att & ~b_occ & ~w_pawn_att).bit_count() - 6
+        b_all_att |= att
+        mob = (att & ~b_occ & ~w_pawn_att).bit_count()
+        vec[18] -= mob - 6
+        if mob <= 1:
+            vec[39] -= 1.0
         vec[34] -= (att & w_majors).bit_count()
         sq_mask = chess.BB_LIGHT_SQUARES if (lsb & chess.BB_LIGHT_SQUARES) else chess.BB_DARK_SQUARES
         vec[19] -= (b_pawns & sq_mask).bit_count()
@@ -270,7 +334,11 @@ def extract_features(board: chess.Board) -> tuple[np.ndarray, int]:
             chess.BB_FILE_ATTACKS[sq][occ & chess.BB_FILE_MASKS[sq]]
             | chess.BB_RANK_ATTACKS[sq][occ & chess.BB_RANK_MASKS[sq]]
         )
-        vec[23] += (att & ~w_occ & ~b_pawn_att).bit_count() - 7
+        w_all_att |= att
+        mob = (att & ~w_occ & ~b_pawn_att).bit_count()
+        vec[23] += mob - 7
+        if mob <= 1:
+            vec[39] += 1.0
         if att & wr_all:
             vec[35] += 0.5
         if att & b_kzone:
@@ -300,7 +368,11 @@ def extract_features(board: chess.Board) -> tuple[np.ndarray, int]:
             chess.BB_FILE_ATTACKS[sq][occ & chess.BB_FILE_MASKS[sq]]
             | chess.BB_RANK_ATTACKS[sq][occ & chess.BB_RANK_MASKS[sq]]
         )
-        vec[23] -= (att & ~b_occ & ~w_pawn_att).bit_count() - 7
+        b_all_att |= att
+        mob = (att & ~b_occ & ~w_pawn_att).bit_count()
+        vec[23] -= mob - 7
+        if mob <= 1:
+            vec[39] -= 1.0
         if att & br_all:
             vec[35] -= 0.5
         if att & w_kzone:
@@ -323,6 +395,7 @@ def extract_features(board: chess.Board) -> tuple[np.ndarray, int]:
             | chess.BB_FILE_ATTACKS[sq][occ & chess.BB_FILE_MASKS[sq]]
             | chess.BB_RANK_ATTACKS[sq][occ & chess.BB_RANK_MASKS[sq]]
         )
+        w_all_att |= att
         vec[24] += (att & ~w_occ & ~b_pawn_att).bit_count() - 14
         if att & b_kzone:
             w_att_units += 5
@@ -344,6 +417,7 @@ def extract_features(board: chess.Board) -> tuple[np.ndarray, int]:
             | chess.BB_FILE_ATTACKS[sq][occ & chess.BB_FILE_MASKS[sq]]
             | chess.BB_RANK_ATTACKS[sq][occ & chess.BB_RANK_MASKS[sq]]
         )
+        b_all_att |= att
         vec[24] -= (att & ~b_occ & ~w_pawn_att).bit_count() - 14
         if att & w_kzone:
             b_att_units += 5
@@ -351,6 +425,11 @@ def extract_features(board: chess.Board) -> tuple[np.ndarray, int]:
             b_q_att = True
         if CHEBY_DIST[sq][wk_sq] <= 3:
             vec[36] -= 2 * (4 - CHEBY_DIST[sq][wk_sq])
+
+    vec[38] = (
+        ((b_occ ^ b_pawns ^ bk_bb) & w_all_att & ~b_pawn_att).bit_count()
+        - ((w_occ ^ w_pawns ^ wk_bb) & b_all_att & ~w_pawn_att).bit_count()
+    )
 
     # --- King PST + Dynamic King Safety ---
     vec[_sym_pst_idx(6, True, wk_sq)] += 1.0
@@ -553,6 +632,8 @@ def fit_weights(data_path: Path, epochs: int = 2500, lr: float = 0.8, l2: float 
         "king_shield", "king_open", "king_semi", "king_adj_open", "king_storm",
         "king_att_lin", "king_att_quad", "tempo",
         "minor_threat", "rook_battery", "king_tropism", "passer_king_dist",
+        "loose_threat", "trapped_piece", "pawn_phalanx", "blocked_center",
+        "central_space", "knight_pawn_scale", "king_wedge", "passer_blocked",
     ]
     print("\nTuned Scalar Weights (MG / EG):")
     scalars = {}
@@ -586,12 +667,13 @@ def main():
     ap.add_argument("--sf-depth", type=int, default=6, help="Stockfish labeling depth (default: 6)")
     ap.add_argument("--seed", type=int, default=777, help="RNG seed")
     ap.add_argument("--skip-gen", action="store_true", help="Fit existing dataset without regenerating")
+    ap.add_argument("--out", type=str, default=str(DATA_PATH), help="Dataset .npz path")
     args = ap.parse_args()
 
     if not args.skip_gen:
         print(f"Generating quiet Chess960 dataset ({args.games} games, SF depth={args.sf_depth})...")
-        generate_dataset(args.games, args.seed, args.sf_depth, DATA_PATH)
-    fit_weights(DATA_PATH)
+        generate_dataset(args.games, args.seed, args.sf_depth, Path(args.out))
+    fit_weights(Path(args.out))
 
 
 if __name__ == "__main__":

@@ -1,27 +1,28 @@
 """
-Sagax (Draft 4) - Chess960 Engine for Chessbot League 2026 (Quant Club, IIT Bombay)
+Sagax (Draft 6) - Chess960 Engine for Chessbot League 2026 (Quant Club, IIT Bombay)
 
 Single-file Python 3.11 engine built strictly on python-chess rules
 (legal_moves, push, pop, outcome, is_repetition, is_fifty_moves).
 
 Architecture overview:
   1. TimeManager: perf_counter deadlines scaled for worker move_stack replay
-     overhead, with PV-instability extension and anytime legal move fallback.
-  2. Iterative Deepening + Aspiration Windows (depth >= 4).
+     overhead, with PV-instability extension and safe fail-low fallback.
+  2. Iterative Deepening + Aspiration Windows (depth >= 4, fail-low midpoint shrink).
   3. Principal Variation Search (PVS / NegaScout) with Alpha-Beta pruning.
-  4. Persistent Fixed-Size Transposition Table (262,144 slots, mate-distance normalized)
-     + Static Eval Cache (65,536 slots).
-  5. Fast Move Ordering: integer move-key matching + bitboard capture checks,
-     TT Move -> Winning/Equal Captures (fast-SEE + MVV-LVA) -> Q/N Promotions ->
-     2 Killer Moves -> Countermove -> History (+ Malus) -> Losing Captures.
+  4. Persistent Transposition Table (262,144 slots, mate-distance normalized,
+     also probed at depth-0 quiescence) + Static Eval Cache (65,536 slots).
+  5. Fast Move Ordering: integer move-key matching + bitboard capture/pawn checks,
+     tuple-key sort without Python lambda overhead, TT Move -> Winning/Equal
+     Captures (fast-SEE + MVV-LVA) -> Q/N Promotions -> 2 Killer Moves ->
+     Countermove -> History (+ Malus) -> Losing Captures.
   6. Selective Search: Check & Pawn-to-7th Extensions, IIR, Improving-aware RFP,
      Null Move Pruning (non-pawn zugzwang guard), Razoring, Futility, LMP, LMR.
-  7. Quiescence Search: Stand-pat, Delta Pruning, SEE filtering, MVV-LVA captures,
-     plus to_mask-filtered 1st-ply safe quiet checks.
-  8. Texel-Tuned Tapered Chess960 Evaluation: Precomputed Material+PST tables,
-     Bishop Pair, Bitboard Pawn Structure, Tarrasch Rook-Behind-Passer,
-     Unblocked 7th-Rank Passer, Passer-King Proximity, Opposite-Colored Bishop
-     Draw Scaling, Safe Mobility, Pawn & Minor Threats, Knight Outposts,
+  7. Quiescence Search: TT Probe/Store (qs_ply=0), Stand-pat, Delta Pruning,
+     SEE filtering, MVV-LVA captures, plus to_mask-filtered 1st-ply safe quiet checks.
+  8. Fast Bitboard Tapered Chess960 Evaluation: Texel-tuned Material+PST tables,
+     local-bound bitboard lookups, Bishop Pair, Bitboard Pawn Structure,
+     Tarrasch Rook-Behind-Passer, Unblocked 7th-Rank Passer, Passer-King Proximity,
+     Opposite-Colored Bishop Draw Scaling, Safe Mobility, Threats, Outposts,
      Rook Open/7th/Battery, Dynamic King Safety, and Mop-Up.
 """
 
@@ -53,13 +54,13 @@ EVAL_MASK = EVAL_SIZE - 1
 # Base piece values for SEE & MVV-LVA (centipawns).
 SEE_VALUES = (0, 100, 380, 395, 575, 1180, 20_000)
 
-# Texel-tuned tapered material values (MG, EG) scaled to ~95 cp pawn anchor.
-MG_VAL = (0, 95, 430, 445, 585, 1210, 0)
-EG_VAL = (0, 85, 305, 320, 560, 1110, 0)
+# Texel-tuned tapered material values (MG, EG) — Draft 6 Chess960 22.9k fit
+MG_VAL = (0, 85, 409, 460, 600, 1201, 0)
+EG_VAL = (0, 69, 352, 333, 581, 1083, 0)
 MAX_PHASE = 24
 
-BISHOP_PAIR_MG = 78
-BISHOP_PAIR_EG = 55
+BISHOP_PAIR_MG = 44
+BISHOP_PAIR_EG = 76
 
 # ---------------------------------------------------------------------------
 # Texel-Tuned Piece-Square Tables (White perspective: row 0 = rank 8, row 7 = rank 1)
@@ -67,123 +68,123 @@ BISHOP_PAIR_EG = 55
 # ---------------------------------------------------------------------------
 _MG_PAWN = (
     0,   0,   0,   0,   0,   0,   0,   0,
-    37,  83,  94,  87,  87,  94,  83,  37,
-    -17, 19,  37,  51,  51,  37,  19, -17,
-    -12, 18,  27,  28,  28,  27,  18, -12,
-    -23, 13,  13,  20,  20,  13,  13, -23,
-    -30,  5,  -7,  -2,  -2,  -7,   5, -30,
-    -30,  5,   4,  -3,  -3,   4,   5, -30,
+    40,  95, 107,  97,  97, 107,  95,  40,
+    -18, 20,  43,  58,  58,  43,  20, -18,
+    1,   11,  29,  45,  45,  29,  11,   1,
+    -25, -2,  12,  28,  28,  12,  -2, -25,
+    -34, -7,  -9,   2,   2,  -9,  -7, -34,
+    -29,  6,   6,   1,   1,   6,   6, -29,
     0,   0,   0,   0,   0,   0,   0,   0,
 )
 _EG_PAWN = (
     0,   0,   0,   0,   0,   0,   0,   0,
-    193, 183, 166, 151, 151, 166, 183, 193,
-    87,  94,  74,  65,  65,  74,  94,  87,
-    20,  20,   7,  11,  11,   7,  20,  20,
-    12,   4,   2,  -3,  -3,   2,   4,  12,
-    2,  -6,  16,   5,   5,  16,  -6,   2,
-    12,   1,  14,  25,  25,  14,   1,  12,
+    212, 207, 186, 169, 169, 186, 207, 212,
+    87,  100,  84,  73,  73,  84, 100,  87,
+    24,   16,  10,  16,  16,  10,  16,  24,
+    18,    7,  10,  -5,  -5,  10,   7,  18,
+    3,    -2,  16,   6,   6,  16,  -2,   3,
+    26,   16,  18,  30,  30,  18,  16,  26,
     0,   0,   0,   0,   0,   0,   0,   0,
 )
 _MG_KNIGHT = (
-    -127, -51, -62,   0,   0, -62, -51, -127,
-    -45, -12,  62,  30,  30,  62, -12,  -45,
-    -3,  65,  79,  69,  69,  79,  65,   -3,
-    12,  20,  46,  41,  41,  46,  20,   12,
-    -5,  15,  20,  29,  29,  20,  15,   -5,
-    -27, -1,  16,  11,  11,  16,  -1,  -27,
-    -25, -23, -9,   5,   5,  -9, -23,  -25,
-    -59, -24, -28, -20, -20, -28, -24,  -59,
+    -147, -60, -73,   0,   0, -73, -60, -147,
+    -52,  -16,  69,  34,  34,  69, -16,  -52,
+    -5,    74,  85,  77,  77,  85,  74,   -5,
+    10,    28,  47,  51,  51,  47,  28,   10,
+    -1,    22,  18,  32,  32,  18,  22,   -1,
+    -39,   -1,   6,  23,  23,   6,  -1,  -39,
+    -29,  -24,  -7,   3,   3,  -7, -24,  -29,
+    -56,  -27, -27, -22, -22, -27, -27,  -56,
 )
 _EG_KNIGHT = (
-    -78, -51, -22, -31, -31, -22, -51, -78,
-    -39, -16, -24,  -8,  -8, -24, -16, -39,
-    -34, -20,   1,   0,   0,   1, -20, -34,
-    -18,   9,  14,  24,  24,  14,   9, -18,
-    -17,  -2,  19,  25,  25,  19,  -2, -17,
-    -23,  -7,   3,  12,  12,   3,  -7, -23,
-    -44, -21, -10,  -5,  -5, -10, -21, -44,
-    -50, -51, -20, -22, -22, -20, -51, -50,
+    -92, -61, -27, -37, -37, -27, -61, -92,
+    -46, -20, -31, -12, -12, -31, -20, -46,
+    -42, -24,  -6,  -2,  -2,  -6, -24, -42,
+    -21,  10,  18,  25,  25,  18,  10, -21,
+    -18,   0,  18,  27,  27,  18,   0, -18,
+    -26,  -3,   6,  22,  22,   6,  -3, -26,
+    -51, -19,  -5,  -6,  -6,  -5, -19, -51,
+    -56, -62, -22, -25, -25, -22, -62, -56,
 )
 _MG_BISHOP = (
-    -22,   4, -59, -30, -30, -59,   4, -22,
-    -30,  19,  19,   9,   9,  19,  19, -30,
-    -8,  37,  48,  37,  37,  48,  37,  -8,
-    -7,   5,  27,  42,  42,  27,   5,  -7,
-    -2,   6,  14,  23,  23,  14,   6,  -2,
-    9,  16,  14,  12,  12,  14,  16,   9,
-    6,  17,  15,  12,  12,  15,  17,   6,
-    -22,  -9,   2,  -4,  -4,   2,  -9, -22,
+    -21,   2, -69, -36, -36, -69,   2, -21,
+    -34,  23,  22,  12,  12,  22,  23, -34,
+    -7,   42,  54,  45,  45,  54,  42,  -7,
+    -10,   3,  28,  50,  50,  28,   3, -10,
+    2,     3,  17,  27,  27,  17,   3,   2,
+    12,   11,  16,  17,  17,  16,  11,  12,
+    6,    18,  15,  10,  10,  15,  18,   6,
+    -14, -10,   2,   2,   2,   2, -10, -14,
 )
 _EG_BISHOP = (
-    -20, -20,  -9,  -9,  -9,  -9, -20, -20,
-    -12,  -7,  -5,  -7,  -7,  -5,  -7, -12,
-    3,  -5,   5,  -1,  -1,   5,  -5,   3,
-    -2,   5,  11,   9,   9,  11,   5,  -2,
-    -7,   2,  14,  12,  12,  14,   2,  -7,
-    -12,  -8,   8,  12,  12,   8,  -8, -12,
-    -22, -15,  -9,   3,   3,  -9, -15, -22,
-    -21,  -5, -19,  -8,  -8, -19,  -5, -21,
+    -22, -24, -10, -10, -10, -10, -24, -22,
+    -17,  -9,  -7,  -7,  -7,  -7,  -9, -17,
+    1,    -8,   5,  -1,  -1,   5,  -8,   1,
+    -5,    6,  11,  10,  10,  11,   6,  -5,
+    -6,    0,  19,  16,  16,  19,   0,  -6,
+    -14,  -2,   7,  10,  10,   7,  -2, -14,
+    -26, -13, -15,   0,   0, -15, -13, -26,
+    -28,  -4, -22,  -8,  -8, -22,  -4, -28,
 )
 _MG_ROOK = (
-    38,  37,  21,  57,  57,  21,  37,  38,
-    35,  32,  61,  68,  68,  61,  32,  35,
-    5,  40,  35,  27,  27,  35,  40,   5,
-    -25,  -9,  22,  23,  23,  22,  -9, -25,
-    -30, -11,  -9,   7,   7,  -9, -11, -30,
-    -35, -15,  -4,  -5,  -5,  -4, -15, -35,
-    -51, -10,  -9,  -7,  -7,  -9, -10, -51,
-    -30, -12,  -1,  12,  12,  -1, -12, -30,
+    44,  42,  23,  65,  65,  23,  42,  44,
+    34,  36,  74,  82,  82,  74,  36,  34,
+    9,   45,  41,  33,  33,  41,  45,   9,
+    -28, -10, 26,  24,  24,  26, -10, -28,
+    -36, -11, -8,   6,   6,  -8, -11, -36,
+    -27, -14, -3,  -2,  -2,  -3, -14, -27,
+    -64, -13, -18, -2,  -2, -18, -13, -64,
+    -46, -16,  2,   6,   6,   2, -16, -46,
 )
 _EG_ROOK = (
-    8,  10,  16,  13,  13,  16,  10,   8,
-    5,  14,  11,   2,   2,  11,  14,   5,
-    0,  -2,   0,   6,   6,   0,  -2,   0,
-    1,   1,  11,   2,   2,  11,   1,   1,
-    -7,  -2,   2,   1,   1,   2,  -2,  -7,
-    -10,  -7,  -5,  -2,  -2,  -5,  -7, -10,
-    -6, -11,  -9,  -6,  -6,  -9, -11,  -6,
-    -8,   9,  -8,  -8,  -8,  -8,   9,  -8,
+    8,   9,  15,  13,  13,  15,   9,   8,
+    -2, 17,  17,   6,   6,  17,  17,  -2,
+    4,  -2,  -1,   8,   8,  -1,  -2,   4,
+    5,   2,  14,   2,   2,  14,   2,   5,
+    -7,  0,   3,   1,   1,   3,   0,  -7,
+    -10, -10, -12, -4, -4, -12, -10, -10,
+    -12, -12, -14, -5, -5, -14, -12, -12,
+    -10,  2, -12, -4,  -4, -12,   2, -10,
 )
 _MG_QUEEN = (
-    7,  20,  36,  34,  34,  36,  20,   7,
-    10,  -5,  24,  -7,  -7,  24,  -5,  10,
-    20,  15,  32,  17,  17,  32,  15,  20,
-    -14, -12,  -4,  -7,  -7,  -4, -12, -14,
-    -9,  -9,  -8,  -9,  -9,  -8,  -9,  -9,
-    -5,   8,  -7,  -2,  -2,  -7,   8,  -5,
-    -12,  -7,   7,   9,   9,   7,  -7, -12,
-    -20, -22, -14,   5,   5, -14, -22, -20,
+    5,   22,  41,  39,  39,  41,  22,   5,
+    10,  -6,  25, -12, -12,  25,  -6,  10,
+    18,  19,  34,  19,  19,  34,  19,  18,
+    -17, -13, -7, -11, -11,  -7, -13, -17,
+    -6,  -11, -6, -13, -13,  -6, -11,  -6,
+    -9,   12, -13, -6,  -6, -13,  12,  -9,
+    -10,  -2,   9, 10,  10,   9,  -2, -10,
+    -18, -18,  -9, -3,  -3,  -9, -18, -18,
 )
 _EG_QUEEN = (
-    2,  12,  19,  26,  26,  19,  12,   2,
-    -9,  22,  27,  49,  49,  27,  22,  -9,
-    -6,  12,  25,  47,  47,  25,  12,  -6,
-    16,  40,  34,  50,  50,  34,  40,  16,
-    2,  34,  25,  39,  39,  25,  34,   2,
-    -7, -10,  15,  11,  11,  15, -10,  -7,
-    -26, -30, -27, -17, -17, -27, -30, -26,
-    -37, -26, -27, -27, -27, -27, -26, -37,
+    -1,  14,  20,  30,  30,  20,  14,  -1,
+    -11, 25,  30,  54,  54,  30,  25, -11,
+    -9,  13,  28,  54,  54,  28,  13,  -9,
+    18,  46,  38,  60,  60,  38,  46,  18,
+    2,   38,  30,  44,  44,  30,  38,   2,
+    -10, -10, 18,  13,  13,  18, -10, -10,
+    -30, -34, -30, -24, -24, -30, -34, -30,
+    -44, -32, -32, -35, -35, -32, -32, -44,
 )
 _MG_KING = (
-    -71, -48, -47, -59, -59, -47, -48, -71,
-    -47, -35, -36, -48, -48, -36, -35, -47,
-    -23, -12, -23, -36, -36, -23, -12, -23,
-    -24, -24, -30, -41, -41, -30, -24, -24,
-    -37, -19, -37, -48, -48, -37, -19, -37,
-    -20, -14, -27, -49, -49, -27, -14, -20,
-    11,  16,  -5, -44, -44,  -5,  16,  11,
-    -4,  28,  -2, -21, -21,  -2,  28,  -4,
+    -82, -55, -54, -68, -68, -54, -55, -82,
+    -54, -41, -42, -56, -56, -42, -41, -54,
+    -26, -14, -27, -42, -42, -27, -14, -26,
+    -29, -29, -35, -49, -49, -35, -29, -29,
+    -46, -24, -44, -56, -56, -44, -24, -46,
+    -22, -21, -33, -58, -58, -33, -21, -22,
+    18,   24, -14, -53, -53, -14,  24,  18,
+    7,    37,  -4, -26, -26,  -4,  37,   7,
 )
 _EG_KING = (
-    -72, -37, -19, -17, -17, -19, -37, -72,
-    -14,  16,  14,  16,  16,  14,  16, -14,
-    9,  16,  30,  27,  27,  30,  16,   9,
-    -9,  18,  25,  33,  33,  25,  18,  -9,
-    -20,  -5,  22,  27,  27,  22,  -5, -20,
-    -16,   2,   7,  20,  20,   7,   2, -16,
-    -20,  -5,   8,   8,   8,   8,  -5, -20,
-    -44, -30, -23,  -7,  -7, -23, -30, -44,
+    -83, -42, -20, -16, -16, -20, -42, -83,
+    -16,  18,  18,  19,  19,  18,  18, -16,
+    10,   21,  39,  31,  31,  39,  21,  10,
+    -10,  18,  28,  32,  32,  28,  18, -10,
+    -24,  -6,  25,  31,  31,  25,  -6, -24,
+    -20,  -3,   4,  23,  23,   4,  -3, -20,
+    -20,  -3,   6,   4,   4,   6,  -3, -20,
+    -47, -29, -22, -12, -12, -22, -29, -47,
 )
 
 
@@ -225,7 +226,11 @@ PASSED_MASKS = [[0] * 64, [0] * 64]
 OUTPOST_MASKS = [[0] * 64, [0] * 64]
 SHIELD_MASKS = [[0] * 64, [0] * 64]
 STORM_MASKS = [[0] * 64, [0] * 64]
+WEDGE_MASKS = [[0] * 64, [0] * 64]
 BEHIND_FILE_MASKS = [[0] * 64, [0] * 64]
+_CENTER_FILES = chess.BB_FILE_C | chess.BB_FILE_D | chess.BB_FILE_E | chess.BB_FILE_F
+_W_SPACE_MASK = (chess.BB_RANK_2 | chess.BB_RANK_3 | chess.BB_RANK_4) & _CENTER_FILES
+_B_SPACE_MASK = (chess.BB_RANK_5 | chess.BB_RANK_6 | chess.BB_RANK_7) & _CENTER_FILES
 KING_ZONE = [0] * 64
 CENTER_DIST = [0] * 64
 SQ_DIST = [[0] * 64 for _ in range(64)]
@@ -272,6 +277,10 @@ for _sq in range(64):
             _b_storm |= chess.BB_RANKS[_rr]
     STORM_MASKS[1][_sq] = _files & _w_storm
     STORM_MASKS[0][_sq] = _files & _b_storm
+    if _r <= 1:
+        WEDGE_MASKS[1][_sq] = _files & (chess.BB_RANK_2 | chess.BB_RANK_3)
+    if _r >= 6:
+        WEDGE_MASKS[0][_sq] = _files & (chess.BB_RANK_6 | chess.BB_RANK_7)
 
     KING_ZONE[_sq] = chess.BB_KING_ATTACKS[_sq] | (1 << _sq)
     CENTER_DIST[_sq] = max(3 - _f, _f - 4) + max(3 - _r, _r - 4)
@@ -286,8 +295,8 @@ for _d in range(1, 64):
     for _m in range(1, 64):
         LMR_TABLE[_d][_m] = max(0, int(0.45 + math.log(_d) * math.log(_m) / 2.25))
 
-PASSED_MG = (0, 8, 14, 24, 44, 82, 138, 0)
-PASSED_EG = (0, 14, 26, 48, 86, 132, 210, 0)
+PASSED_MG = (0, 12, 3, 9, 36, 66, 121, 0)
+PASSED_EG = (0, 14, 35, 69, 79, 105, 157, 0)
 
 # ---------------------------------------------------------------------------
 # Persistent Transposition Table & Eval Cache (Per Game Process)
@@ -303,6 +312,22 @@ _tt_generation = 0
 _eval_key = [0] * EVAL_SIZE
 _eval_val = [0] * EVAL_SIZE
 
+# Local aliases for python-chess bitboard tables (avoids module attr lookup in hot loops)
+_BB_FILES = chess.BB_FILES
+_BB_PAWN_ATT = chess.BB_PAWN_ATTACKS
+_BB_KNIGHT_ATT = chess.BB_KNIGHT_ATTACKS
+_BB_DIAG_ATT = chess.BB_DIAG_ATTACKS
+_BB_DIAG_MASK = chess.BB_DIAG_MASKS
+_BB_FILE_ATT = chess.BB_FILE_ATTACKS
+_BB_FILE_MASK = chess.BB_FILE_MASKS
+_BB_RANK_ATT = chess.BB_RANK_ATTACKS
+_BB_RANK_MASK = chess.BB_RANK_MASKS
+_BB_LIGHT_SQ = chess.BB_LIGHT_SQUARES
+_BB_DARK_SQ = chess.BB_DARK_SQUARES
+_BB_FILE_A = chess.BB_FILE_A
+_BB_FILE_H = chess.BB_FILE_H
+_BB_ALL = chess.BB_ALL
+
 
 def _tt_store(key: int, depth: int, flag: int, score: int, move: chess.Move | None, ply: int) -> None:
     idx = key & TT_MASK
@@ -310,8 +335,8 @@ def _tt_store(key: int, depth: int, flag: int, score: int, move: chess.Move | No
     if (
         old_key == 0
         or (old_key == key and (depth >= _tt_depth[idx] or flag == TT_EXACT))
-        or _tt_age[idx] != _tt_generation
-        or depth >= _tt_depth[idx]
+        or (depth > 0 and (_tt_age[idx] != _tt_generation or depth >= _tt_depth[idx]))
+        or _tt_depth[idx] <= 0
     ):
         _tt_key[idx] = key
         _tt_depth[idx] = depth
@@ -438,7 +463,23 @@ def _see(board: chess.Board, move: chess.Move) -> int:
 # ---------------------------------------------------------------------------
 # Tapered Chess960 Evaluation (Draft 4: Endgame & Speed Upgrades)
 # ---------------------------------------------------------------------------
-def _evaluate_standard(board: chess.Board) -> int:
+def _evaluate_standard(
+    board: chess.Board,
+    _BB_FILES=_BB_FILES,
+    _BB_PAWN_ATT=_BB_PAWN_ATT,
+    _BB_KNIGHT_ATT=_BB_KNIGHT_ATT,
+    _BB_DIAG_ATT=_BB_DIAG_ATT,
+    _BB_DIAG_MASK=_BB_DIAG_MASK,
+    _BB_FILE_ATT=_BB_FILE_ATT,
+    _BB_FILE_MASK=_BB_FILE_MASK,
+    _BB_RANK_ATT=_BB_RANK_ATT,
+    _BB_RANK_MASK=_BB_RANK_MASK,
+    _BB_LIGHT_SQ=_BB_LIGHT_SQ,
+    _BB_DARK_SQ=_BB_DARK_SQ,
+    _BB_FILE_A=_BB_FILE_A,
+    _BB_FILE_H=_BB_FILE_H,
+    _BB_ALL=_BB_ALL,
+) -> int:
     """
     Bitboard tapered evaluation (MG <-> EG) from side-to-move's perspective.
     Precomputed Material+PST tables, Tarrasch rook-behind-passer, unblocked
@@ -477,14 +518,33 @@ def _evaluate_standard(board: chess.Board) -> int:
     w_pst_p_mg, w_pst_p_eg = PST_MAT_MG[1][1], PST_MAT_EG[1][1]
     b_pst_p_mg, b_pst_p_eg = PST_MAT_MG[1][0], PST_MAT_EG[1][0]
 
-    # --- Pawns & Pawn Threats ---
-    w_pawn_att = (((w_pawns << 7) & ~chess.BB_FILE_H) | ((w_pawns << 9) & ~chess.BB_FILE_A)) & chess.BB_ALL
-    b_pawn_att = ((b_pawns >> 7) & ~chess.BB_FILE_A) | ((b_pawns >> 9) & ~chess.BB_FILE_H)
+    # --- Pawns, Phalanx, Space, Blocked Center, Threats ---
+    w_pawn_att = (((w_pawns << 7) & ~_BB_FILE_H) | ((w_pawns << 9) & ~_BB_FILE_A)) & _BB_ALL
+    b_pawn_att = ((b_pawns >> 7) & ~_BB_FILE_A) | ((b_pawns >> 9) & ~_BB_FILE_H)
+    w_all_att = w_pawn_att
+    b_all_att = b_pawn_att
 
     w_threats = (w_pawn_att & (b_occ ^ b_pawns ^ bk_bb)).bit_count()
     b_threats = (b_pawn_att & (w_occ ^ w_pawns ^ wk_bb)).bit_count()
-    mg += (w_threats - b_threats) * 58
-    eg += (w_threats - b_threats) * 14
+    mg += (w_threats - b_threats) * 44
+    eg += (w_threats - b_threats) * 15
+
+    phalanx_diff = ((w_pawns << 1) & ~_BB_FILE_A & w_pawns).bit_count() - ((b_pawns << 1) & ~_BB_FILE_A & b_pawns).bit_count()
+    mg -= phalanx_diff * 2
+    eg += phalanx_diff * 28
+
+    blk_diff = (
+        int(bool((w_pawns & chess.BB_D2) and (w_occ & chess.BB_D3)))
+        + int(bool((w_pawns & chess.BB_E2) and (w_occ & chess.BB_E3)))
+        - int(bool((b_pawns & chess.BB_D7) and (b_occ & chess.BB_D6)))
+        - int(bool((b_pawns & chess.BB_E7) and (b_occ & chess.BB_E6)))
+    )
+    mg -= blk_diff * 12
+    eg -= blk_diff * 11
+
+    space_diff = (_W_SPACE_MASK & ~w_pawns & ~b_pawn_att).bit_count() - (_B_SPACE_MASK & ~b_pawns & ~w_pawn_att).bit_count()
+    mg -= space_diff * 2
+    eg -= space_diff * 8
 
     wp = w_pawns
     while wp:
@@ -498,15 +558,19 @@ def _evaluate_standard(board: chess.Board) -> int:
         if not (PASSED_MASKS[1][sq] & b_pawns):
             mg += PASSED_MG[r]
             eg += PASSED_EG[r]
-            if not (chess.BB_FILES[f] & occ & ~((1 << (sq + 1)) - 1)):
-                eg += 12
+            if not (_BB_FILES[f] & occ & ~((1 << (sq + 1)) - 1)):
+                mg -= 25
+                eg -= 11
                 if r == 6:
                     mg += 55
                     eg += 105
+            elif r >= 3 and ((occ >> (sq + 8)) & 1):
+                mg -= 19
+                eg -= 53
             if r >= 4:
                 k_diff = CHEBY_DIST[sq][bk_sq] - CHEBY_DIST[sq][wk_sq]
-                mg += k_diff * 15
-                eg += k_diff * 15
+                mg += k_diff * 6
+                eg += k_diff * 22
             if r >= 3:
                 behind = BEHIND_FILE_MASKS[1][sq]
                 if behind & wr_all:
@@ -515,14 +579,14 @@ def _evaluate_standard(board: chess.Board) -> int:
                 if behind & br_all:
                     eg -= 14
         if not (ADJ_FILE_MASKS[f] & w_pawns):
-            mg -= 4
-            eg -= 17
+            mg -= 14
+            eg -= 15
         if (FILE_MASKS[f] & w_pawns) ^ lsb:
-            mg -= 9
-            eg -= 13
-        if chess.BB_PAWN_ATTACKS[chess.BLACK][sq] & w_pawns:
-            mg += 9
-            eg += 9
+            mg -= 13
+            eg -= 2
+        if _BB_PAWN_ATT[0][sq] & w_pawns:
+            mg += 14
+            eg += 6
 
     bp = b_pawns
     while bp:
@@ -536,15 +600,19 @@ def _evaluate_standard(board: chess.Board) -> int:
         if not (PASSED_MASKS[0][sq] & w_pawns):
             mg -= PASSED_MG[r]
             eg -= PASSED_EG[r]
-            if not (chess.BB_FILES[f] & occ & ((1 << sq) - 1)):
-                eg -= 12
+            if not (_BB_FILES[f] & occ & ((1 << sq) - 1)):
+                mg += 25
+                eg += 11
                 if r == 6:
                     mg -= 55
                     eg -= 105
+            elif r >= 3 and ((occ >> (sq - 8)) & 1):
+                mg += 19
+                eg += 53
             if r >= 4:
                 k_diff = CHEBY_DIST[sq][wk_sq] - CHEBY_DIST[sq][bk_sq]
-                mg -= k_diff * 15
-                eg -= k_diff * 15
+                mg -= k_diff * 6
+                eg -= k_diff * 22
             if r >= 3:
                 behind = BEHIND_FILE_MASKS[0][sq]
                 if behind & br_all:
@@ -553,14 +621,14 @@ def _evaluate_standard(board: chess.Board) -> int:
                 if behind & wr_all:
                     eg += 14
         if not (ADJ_FILE_MASKS[f] & b_pawns):
-            mg += 4
-            eg += 17
+            mg += 14
+            eg += 15
         if (FILE_MASKS[f] & b_pawns) ^ lsb:
-            mg += 9
-            eg += 13
-        if chess.BB_PAWN_ATTACKS[chess.WHITE][sq] & b_pawns:
-            mg -= 9
-            eg -= 9
+            mg += 13
+            eg += 2
+        if _BB_PAWN_ATT[1][sq] & b_pawns:
+            mg -= 14
+            eg -= 6
 
     w_att_units = w_att_cnt = 0
     w_q_att = False
@@ -571,7 +639,9 @@ def _evaluate_standard(board: chess.Board) -> int:
     w_pst_n_mg, w_pst_n_eg = PST_MAT_MG[2][1], PST_MAT_EG[2][1]
     b_pst_n_mg, b_pst_n_eg = PST_MAT_MG[2][0], PST_MAT_EG[2][0]
 
-    wn = knights & w_occ
+    wn_all = knights & w_occ
+    wn_cnt = wn_all.bit_count()
+    wn = wn_all
     while wn:
         lsb = wn & -wn
         sq = lsb.bit_length() - 1
@@ -579,23 +649,29 @@ def _evaluate_standard(board: chess.Board) -> int:
         phase += 1
         mg += w_pst_n_mg[sq]
         eg += w_pst_n_eg[sq]
-        att = chess.BB_KNIGHT_ATTACKS[sq]
+        att = _BB_KNIGHT_ATT[sq]
+        w_all_att |= att
         mob = (att & ~w_occ & ~b_pawn_att).bit_count()
-        mg += (mob - 4) * 5
-        eg += (mob - 4) * 2
+        mg += (mob - 4) * 4
+        eg += (mob - 4) * 3
+        if mob <= 1:
+            mg -= 14
+            eg -= 29
         if att & b_majors:
             t_cnt = (att & b_majors).bit_count()
-            mg += t_cnt * 42
-            eg += t_cnt * 16
+            mg += t_cnt * 45
+            eg += t_cnt * 9
         if (sq >> 3) >= 3 and not (OUTPOST_MASKS[1][sq] & b_pawns):
-            if chess.BB_PAWN_ATTACKS[chess.BLACK][sq] & w_pawns:
-                mg += 26
-                eg += 15
+            if _BB_PAWN_ATT[0][sq] & w_pawns:
+                mg += 8
+                eg += 17
         if att & b_kzone:
             w_att_units += 2
             w_att_cnt += 1
 
-    bn = knights & b_occ
+    bn_all = knights & b_occ
+    bn_cnt = bn_all.bit_count()
+    bn = bn_all
     while bn:
         lsb = bn & -bn
         sq = lsb.bit_length() - 1
@@ -603,21 +679,29 @@ def _evaluate_standard(board: chess.Board) -> int:
         phase += 1
         mg -= b_pst_n_mg[sq]
         eg -= b_pst_n_eg[sq]
-        att = chess.BB_KNIGHT_ATTACKS[sq]
+        att = _BB_KNIGHT_ATT[sq]
+        b_all_att |= att
         mob = (att & ~b_occ & ~w_pawn_att).bit_count()
-        mg -= (mob - 4) * 5
-        eg -= (mob - 4) * 2
+        mg -= (mob - 4) * 4
+        eg -= (mob - 4) * 3
+        if mob <= 1:
+            mg += 14
+            eg += 29
         if att & w_majors:
             t_cnt = (att & w_majors).bit_count()
-            mg -= t_cnt * 42
-            eg -= t_cnt * 16
+            mg -= t_cnt * 45
+            eg -= t_cnt * 9
         if (sq >> 3) <= 4 and not (OUTPOST_MASKS[0][sq] & w_pawns):
-            if chess.BB_PAWN_ATTACKS[chess.WHITE][sq] & b_pawns:
-                mg -= 26
-                eg -= 15
+            if _BB_PAWN_ATT[1][sq] & b_pawns:
+                mg -= 8
+                eg -= 17
         if att & w_kzone:
             b_att_units += 2
             b_att_cnt += 1
+
+    k_scale = (pawns.bit_count() - 10) * (wn_cnt - bn_cnt)
+    mg += k_scale
+    eg += k_scale * 10
 
     # --- Bishops ---
     w_pst_b_mg, w_pst_b_eg = PST_MAT_MG[3][1], PST_MAT_EG[3][1]
@@ -636,16 +720,22 @@ def _evaluate_standard(board: chess.Board) -> int:
         phase += 1
         mg += w_pst_b_mg[sq]
         eg += w_pst_b_eg[sq]
-        att = chess.BB_DIAG_ATTACKS[sq][occ & chess.BB_DIAG_MASKS[sq]]
+        att = _BB_DIAG_ATT[sq][occ & _BB_DIAG_MASK[sq]]
+        w_all_att |= att
         mob = (att & ~w_occ & ~b_pawn_att).bit_count()
-        mg += (mob - 6) * 9
-        eg += (mob - 6) * 3
+        mg += (mob - 6) * 8
+        eg -= (mob - 6) * 2
+        if mob <= 1:
+            mg -= 14
+            eg -= 29
         if att & b_majors:
             t_cnt = (att & b_majors).bit_count()
-            mg += t_cnt * 42
-            eg += t_cnt * 16
-        sq_mask = chess.BB_LIGHT_SQUARES if (lsb & chess.BB_LIGHT_SQUARES) else chess.BB_DARK_SQUARES
-        eg -= (w_pawns & sq_mask).bit_count() * 5
+            mg += t_cnt * 45
+            eg += t_cnt * 9
+        sq_mask = _BB_LIGHT_SQ if (lsb & _BB_LIGHT_SQ) else _BB_DARK_SQ
+        bp_cnt = (w_pawns & sq_mask).bit_count()
+        mg -= bp_cnt * 7
+        eg -= bp_cnt * 4
         if att & b_kzone:
             w_att_units += 2
             w_att_cnt += 1
@@ -663,16 +753,22 @@ def _evaluate_standard(board: chess.Board) -> int:
         phase += 1
         mg -= b_pst_b_mg[sq]
         eg -= b_pst_b_eg[sq]
-        att = chess.BB_DIAG_ATTACKS[sq][occ & chess.BB_DIAG_MASKS[sq]]
+        att = _BB_DIAG_ATT[sq][occ & _BB_DIAG_MASK[sq]]
+        b_all_att |= att
         mob = (att & ~b_occ & ~w_pawn_att).bit_count()
-        mg -= (mob - 6) * 9
-        eg -= (mob - 6) * 3
+        mg -= (mob - 6) * 8
+        eg += (mob - 6) * 2
+        if mob <= 1:
+            mg += 14
+            eg += 29
         if att & w_majors:
             t_cnt = (att & w_majors).bit_count()
-            mg -= t_cnt * 42
-            eg -= t_cnt * 16
-        sq_mask = chess.BB_LIGHT_SQUARES if (lsb & chess.BB_LIGHT_SQUARES) else chess.BB_DARK_SQUARES
-        eg += (b_pawns & sq_mask).bit_count() * 5
+            mg -= t_cnt * 45
+            eg -= t_cnt * 9
+        sq_mask = _BB_LIGHT_SQ if (lsb & _BB_LIGHT_SQ) else _BB_DARK_SQ
+        bp_cnt = (b_pawns & sq_mask).bit_count()
+        mg += bp_cnt * 7
+        eg += bp_cnt * 4
         if att & w_kzone:
             b_att_units += 2
             b_att_cnt += 1
@@ -692,28 +788,35 @@ def _evaluate_standard(board: chess.Board) -> int:
         fmask = FILE_MASKS[sq & 7]
         if not (fmask & w_pawns):
             if not (fmask & b_pawns):
-                mg += 28
-                eg += 14
+                mg += 29
+                eg -= 5
             else:
-                mg += 8
-                eg += 24
+                mg += 10
+                eg += 25
         if (sq >> 3) == 6:
-            mg += 14
-            eg += 22
+            mg -= 10
+            eg += 3
         att = (
-            chess.BB_FILE_ATTACKS[sq][occ & chess.BB_FILE_MASKS[sq]]
-            | chess.BB_RANK_ATTACKS[sq][occ & chess.BB_RANK_MASKS[sq]]
+            _BB_FILE_ATT[sq][occ & _BB_FILE_MASK[sq]]
+            | _BB_RANK_ATT[sq][occ & _BB_RANK_MASK[sq]]
         )
+        w_all_att |= att
         mob = (att & ~w_occ & ~b_pawn_att).bit_count()
-        mg += (mob - 7) * 6
-        eg += (mob - 7) * 2
+        mg += (mob - 7) * 7
+        eg -= (mob - 7) * 4
+        if mob <= 1:
+            mg -= 14
+            eg -= 29
         if att & wr_all:
-            mg += 14
+            mg -= 6
+            eg += 6
         if att & b_kzone:
             w_att_units += 3
             w_att_cnt += 1
         if CHEBY_DIST[sq][bk_sq] <= 3:
-            mg += (4 - CHEBY_DIST[sq][bk_sq]) * 18
+            kd = 4 - CHEBY_DIST[sq][bk_sq]
+            mg += kd * 10
+            eg -= kd * 10
 
     br = br_all
     while br:
@@ -726,28 +829,35 @@ def _evaluate_standard(board: chess.Board) -> int:
         fmask = FILE_MASKS[sq & 7]
         if not (fmask & b_pawns):
             if not (fmask & w_pawns):
-                mg -= 28
-                eg -= 14
+                mg -= 29
+                eg += 5
             else:
-                mg -= 8
-                eg -= 24
+                mg -= 10
+                eg -= 25
         if (sq >> 3) == 1:
-            mg -= 14
-            eg -= 22
+            mg += 10
+            eg -= 3
         att = (
-            chess.BB_FILE_ATTACKS[sq][occ & chess.BB_FILE_MASKS[sq]]
-            | chess.BB_RANK_ATTACKS[sq][occ & chess.BB_RANK_MASKS[sq]]
+            _BB_FILE_ATT[sq][occ & _BB_FILE_MASK[sq]]
+            | _BB_RANK_ATT[sq][occ & _BB_RANK_MASK[sq]]
         )
+        b_all_att |= att
         mob = (att & ~b_occ & ~w_pawn_att).bit_count()
-        mg -= (mob - 7) * 6
-        eg -= (mob - 7) * 2
+        mg -= (mob - 7) * 7
+        eg += (mob - 7) * 4
+        if mob <= 1:
+            mg += 14
+            eg += 29
         if att & br_all:
-            mg -= 14
+            mg += 6
+            eg -= 6
         if att & w_kzone:
             b_att_units += 3
             b_att_cnt += 1
         if CHEBY_DIST[sq][wk_sq] <= 3:
-            mg -= (4 - CHEBY_DIST[sq][wk_sq]) * 18
+            kd = 4 - CHEBY_DIST[sq][wk_sq]
+            mg -= kd * 10
+            eg += kd * 10
 
     # --- Queens ---
     w_pst_q_mg, w_pst_q_eg = PST_MAT_MG[5][1], PST_MAT_EG[5][1]
@@ -762,19 +872,22 @@ def _evaluate_standard(board: chess.Board) -> int:
         mg += w_pst_q_mg[sq]
         eg += w_pst_q_eg[sq]
         att = (
-            chess.BB_DIAG_ATTACKS[sq][occ & chess.BB_DIAG_MASKS[sq]]
-            | chess.BB_FILE_ATTACKS[sq][occ & chess.BB_FILE_MASKS[sq]]
-            | chess.BB_RANK_ATTACKS[sq][occ & chess.BB_RANK_MASKS[sq]]
+            _BB_DIAG_ATT[sq][occ & _BB_DIAG_MASK[sq]]
+            | _BB_FILE_ATT[sq][occ & _BB_FILE_MASK[sq]]
+            | _BB_RANK_ATT[sq][occ & _BB_RANK_MASK[sq]]
         )
+        w_all_att |= att
         mob = (att & ~w_occ & ~b_pawn_att).bit_count()
-        mg += (mob - 14) * 5
-        eg += (mob - 14) * 1
+        mg += (mob - 14) * 7
+        eg -= (mob - 14) * 16
         if att & b_kzone:
             w_att_units += 5
             w_att_cnt += 1
             w_q_att = True
         if CHEBY_DIST[sq][bk_sq] <= 3:
-            mg += (4 - CHEBY_DIST[sq][bk_sq]) * 36
+            kd = 4 - CHEBY_DIST[sq][bk_sq]
+            mg += kd * 20
+            eg -= kd * 20
 
     bq = queens & b_occ
     while bq:
@@ -785,19 +898,30 @@ def _evaluate_standard(board: chess.Board) -> int:
         mg -= b_pst_q_mg[sq]
         eg -= b_pst_q_eg[sq]
         att = (
-            chess.BB_DIAG_ATTACKS[sq][occ & chess.BB_DIAG_MASKS[sq]]
-            | chess.BB_FILE_ATTACKS[sq][occ & chess.BB_FILE_MASKS[sq]]
-            | chess.BB_RANK_ATTACKS[sq][occ & chess.BB_RANK_MASKS[sq]]
+            _BB_DIAG_ATT[sq][occ & _BB_DIAG_MASK[sq]]
+            | _BB_FILE_ATT[sq][occ & _BB_FILE_MASK[sq]]
+            | _BB_RANK_ATT[sq][occ & _BB_RANK_MASK[sq]]
         )
+        b_all_att |= att
         mob = (att & ~b_occ & ~w_pawn_att).bit_count()
-        mg -= (mob - 14) * 5
-        eg -= (mob - 14) * 1
+        mg -= (mob - 14) * 7
+        eg += (mob - 14) * 16
         if att & w_kzone:
             b_att_units += 5
             b_att_cnt += 1
             b_q_att = True
         if CHEBY_DIST[sq][wk_sq] <= 3:
-            mg -= (4 - CHEBY_DIST[sq][wk_sq]) * 36
+            kd = 4 - CHEBY_DIST[sq][wk_sq]
+            mg -= kd * 20
+            eg += kd * 20
+
+    # --- Loose / Undefended Non-Pawn Piece Threats ---
+    loose_diff = (
+        ((b_occ ^ b_pawns ^ bk_bb) & w_all_att & ~b_pawn_att).bit_count()
+        - ((w_occ ^ w_pawns ^ wk_bb) & b_all_att & ~w_pawn_att).bit_count()
+    )
+    mg += loose_diff * 9
+    eg += loose_diff * 25
 
     # --- Kings & Dynamic Chess960 King Safety ---
     mg += PST_MAT_MG[6][1][wk_sq] - PST_MAT_MG[6][0][bk_sq]
@@ -806,37 +930,48 @@ def _evaluate_standard(board: chess.Board) -> int:
     if queens or phase >= 8:
         w_shield = (SHIELD_MASKS[1][wk_sq] & w_pawns).bit_count()
         b_shield = (SHIELD_MASKS[0][bk_sq] & b_pawns).bit_count()
-        mg += (w_shield - b_shield) * 16
+        mg += (w_shield - b_shield) * 14
 
         if queens:
             if w_shield < 2:
-                eg -= (2 - w_shield) * 12
+                eg -= (2 - w_shield) * 10
             if b_shield < 2:
-                eg += (2 - b_shield) * 12
+                eg += (2 - b_shield) * 10
 
         wk_f = wk_sq & 7
         bk_f = bk_sq & 7
         if not (FILE_MASKS[wk_f] & w_pawns):
-            mg -= 34 if not (FILE_MASKS[wk_f] & b_pawns) else 36
+            mg -= 28
+            eg -= 25 if not (FILE_MASKS[wk_f] & b_pawns) else 3
         if not (FILE_MASKS[bk_f] & b_pawns):
-            mg += 34 if not (FILE_MASKS[bk_f] & w_pawns) else 36
+            mg += 28
+            eg += 25 if not (FILE_MASKS[bk_f] & w_pawns) else 3
 
         for df in (-1, 1):
             fw = wk_f + df
             if 0 <= fw < 8 and not (FILE_MASKS[fw] & w_pawns):
-                mg -= 15
+                mg -= 6
+                eg -= 20
             fb = bk_f + df
             if 0 <= fb < 8 and not (FILE_MASKS[fb] & b_pawns):
-                mg += 15
+                mg += 6
+                eg += 20
 
         w_storm = (STORM_MASKS[1][wk_sq] & b_pawns).bit_count()
         b_storm = (STORM_MASKS[0][bk_sq] & w_pawns).bit_count()
-        mg -= (w_storm - b_storm) * 15
+        mg -= (w_storm - b_storm) * 28
 
+        wedge_diff = (w_pawns & WEDGE_MASKS[0][bk_sq]).bit_count() - (b_pawns & WEDGE_MASKS[1][wk_sq]).bit_count()
+        mg += wedge_diff * 19
+        eg -= wedge_diff * 34
+
+        mg -= (w_att_units - b_att_units) * 4
         if b_att_cnt >= 2 or b_q_att:
-            mg -= b_att_units * 3 + (b_att_units * b_att_units * 13) // 16
+            mg -= (b_att_units * b_att_units * 14) // 16
+            eg -= (b_att_units * b_att_units * 10) // 16
         if w_att_cnt >= 2 or w_q_att:
-            mg += w_att_units * 3 + (w_att_units * w_att_units * 13) // 16
+            mg += (w_att_units * w_att_units * 14) // 16
+            eg += (w_att_units * w_att_units * 10) // 16
 
     # Endgame scaling: opposite-colored bishops are drawish; otherwise apply mop-up
     if phase == 2 and wb_cnt == 1 and bb_cnt == 1:
@@ -850,11 +985,11 @@ def _evaluate_standard(board: chess.Board) -> int:
 
     # Tempo bonus
     if board.turn == chess.WHITE:
-        mg += 24
-        eg += 12
+        mg += 30
+        eg += 10
     else:
-        mg -= 24
-        eg -= 12
+        mg -= 30
+        eg -= 10
 
     if phase > MAX_PHASE:
         phase = MAX_PHASE
@@ -923,7 +1058,7 @@ class _Searcher:
 
     def _check_time(self) -> None:
         self.nodes += 1
-        if (self.nodes & 127) == 0 and time.perf_counter() >= self.hard_deadline:
+        if (self.nodes & 63) == 0 and time.perf_counter() >= self.hard_deadline:
             raise _SearchTimeout
 
     def _has_non_pawn_material(self, color: bool) -> bool:
@@ -942,6 +1077,7 @@ class _Searcher:
         hist_side = self.history[turn]
         opp_occ = b.occupied_co[not b.turn]
         ep_sq = b.ep_square
+        pawns = b.pawns
 
         tt_id = _move_id(tt_move) if tt_move is not None else -1
         k0, k1 = self.killers[ply] if ply < MAX_PLY else (None, None)
@@ -955,9 +1091,9 @@ class _Searcher:
         cm_id = _move_id(cm) if cm is not None else -1
 
         is_std = self.is_standard
-        scored: list[tuple[int, chess.Move]] = []
+        scored: list[tuple[int, int, chess.Move]] = []
 
-        for m in moves:
+        for idx, m in enumerate(moves):
             mid = m.from_square | (m.to_square << 6) | ((m.promotion or 0) << 12) | ((m.drop or 0) << 16)
             if mid == tt_id:
                 s = 10_000_000
@@ -968,7 +1104,7 @@ class _Searcher:
             else:
                 if is_std:
                     is_cap = bool((opp_occ >> m.to_square) & 1) or (
-                        ep_sq == m.to_square and b.piece_type_at(m.from_square) == chess.PAWN
+                        ep_sq == m.to_square and bool((pawns >> m.from_square) & 1)
                     )
                 else:
                     is_cap = b.is_capture(m)
@@ -999,10 +1135,10 @@ class _Searcher:
                     s = 700_000
                 else:
                     s = hist_side[m.from_square][m.to_square]
-            scored.append((s, m))
+            scored.append((s, -idx, m))
 
-        scored.sort(key=lambda item: item[0], reverse=True)
-        return scored
+        scored.sort(reverse=True)
+        return [(s, m) for s, _, m in scored]
 
     def _order_captures(self) -> list[tuple[int, chess.Move, int]]:
         b = self.board
@@ -1090,10 +1226,23 @@ class _Searcher:
 
         in_check = b.is_check()
         stand_pat = -INF
+        qs_key = 0
+        orig_alpha = alpha
 
         if not in_check:
-            key = hash(b._transposition_key()) & 0xFFFFFFFFFFFFFFFF
-            stand_pat = self._eval_cached(key)
+            qs_key = hash(b._transposition_key()) & 0xFFFFFFFFFFFFFFFF
+            if self.is_standard:
+                tt_idx = qs_key & TT_MASK
+                if _tt_key[tt_idx] == qs_key:
+                    tt_flag = _tt_flag[tt_idx]
+                    tt_val = _score_from_tt(_tt_score[tt_idx], ply)
+                    if tt_flag == TT_EXACT:
+                        return tt_val
+                    if tt_flag == TT_LOWER and tt_val >= beta:
+                        return beta
+                    if tt_flag == TT_UPPER and tt_val <= alpha:
+                        return alpha
+            stand_pat = self._eval_cached(qs_key)
             if stand_pat >= beta:
                 return beta
             if stand_pat > alpha:
@@ -1146,6 +1295,8 @@ class _Searcher:
                 b.pop()
 
             if score >= beta:
+                if qs_key and qs_ply == 0 and self.is_standard:
+                    _tt_store(qs_key, 0, TT_LOWER, beta, move, ply)
                 return beta
             if score > alpha:
                 alpha = score
@@ -1159,10 +1310,14 @@ class _Searcher:
                 finally:
                     b.pop()
                 if score >= beta:
+                    if qs_key:
+                        _tt_store(qs_key, 0, TT_LOWER, beta, move, ply)
                     return beta
                 if score > alpha:
                     alpha = score
 
+        if qs_key and qs_ply == 0 and is_std:
+            _tt_store(qs_key, 0, TT_EXACT if alpha > orig_alpha else TT_UPPER, alpha, None, ply)
         return alpha
 
     def negamax(
@@ -1239,7 +1394,7 @@ class _Searcher:
         # --- Pre-Move Pruning ---
         if self.is_standard and not in_check and not is_pv:
             rfp_margin = (105 if improving else 80) * depth
-            if depth <= 3 and static_eval - rfp_margin >= beta:
+            if depth <= 5 and static_eval - rfp_margin >= beta:
                 return static_eval
 
             if depth == 1 and static_eval + 260 <= alpha:
@@ -1258,6 +1413,7 @@ class _Searcher:
         # --- TT-First Move Execution (Skip legal_moves + ordering on TT cutoffs) ---
         opp_occ = b.occupied_co[not b.turn]
         ep_sq = b.ep_square
+        pawns = b.pawns
         turn_idx = int(b.turn)
         best_score = -INF
         best_move: chess.Move | None = None
@@ -1268,7 +1424,7 @@ class _Searcher:
             tried_tt_id = _move_id(tt_move)
             if self.is_standard:
                 tt_cap = bool((opp_occ >> tt_move.to_square) & 1) or (
-                    ep_sq == tt_move.to_square and b.piece_type_at(tt_move.from_square) == chess.PAWN
+                    ep_sq == tt_move.to_square and bool((pawns >> tt_move.from_square) & 1)
                 )
             else:
                 tt_cap = b.is_capture(tt_move)
@@ -1280,7 +1436,7 @@ class _Searcher:
                     and ply < MAX_PLY - 6
                     and tt_move.promotion is None
                     and (tt_move.to_square >> 3) in (1, 6)
-                    and b.piece_type_at(tt_move.from_square) == chess.PAWN
+                    and bool((pawns >> tt_move.from_square) & 1)
                 )
                 else 0
             )
@@ -1328,7 +1484,7 @@ class _Searcher:
             ordered = self._order_moves(moves, tt_move, ply, prev_move)
             best_move = ordered[0][1]
 
-        can_futility = self.is_standard and not is_pv and not in_check and depth <= 2 and alpha < MATE_THRESHOLD
+        can_futility = self.is_standard and not is_pv and not in_check and depth <= 3 and alpha < MATE_THRESHOLD
         lmp_limit = (3 + depth * depth) if improving else (2 + depth + (depth * depth) // 2)
         can_lmp = self.is_standard and not is_pv and not in_check and depth <= 3
 
@@ -1366,7 +1522,7 @@ class _Searcher:
 
             if self.is_standard:
                 is_cap = bool((opp_occ >> move.to_square) & 1) or (
-                    ep_sq == move.to_square and b.piece_type_at(move.from_square) == chess.PAWN
+                    ep_sq == move.to_square and bool((pawns >> move.from_square) & 1)
                 )
             else:
                 is_cap = b.is_capture(move)
@@ -1377,7 +1533,7 @@ class _Searcher:
                     may_chk = bool(((1 << move.to_square) & chk_to_mask) or ((1 << move.from_square) & chk_ray_mask))
                     if not may_chk or not b.gives_check(move):
                         continue
-                if can_futility and static_eval + 140 * depth <= alpha:
+                if can_futility and static_eval + 135 * depth <= alpha:
                     may_chk = bool(((1 << move.to_square) & chk_to_mask) or ((1 << move.from_square) & chk_ray_mask))
                     if not may_chk or not b.gives_check(move):
                         continue
@@ -1388,7 +1544,7 @@ class _Searcher:
                 and ply < MAX_PLY - 6
                 and move.promotion is None
                 and (move.to_square >> 3) in (1, 6)
-                and b.piece_type_at(move.from_square) == chess.PAWN
+                and bool((pawns >> move.from_square) & 1)
             ):
                 ext = 1
 
@@ -1567,15 +1723,17 @@ def get_move(board: chess.Board, time_limit: float) -> chess.Move:
                         if score > cur_alpha:
                             cur_alpha = score
 
-                best_move = cur_best_move
-                prev_score = cur_best_score
-
                 if cur_best_score <= alpha and alpha > -INF:
                     delta *= 3
+                    beta = (alpha + beta) // 2
                     alpha = -INF if delta > 800 else max(-INF, prev_score - delta)
                     if time.perf_counter() >= hard_deadline:
                         break
                     continue
+
+                best_move = cur_best_move
+                prev_score = cur_best_score
+
                 if cur_best_score >= beta and beta < INF:
                     delta *= 3
                     beta = INF if delta > 800 else min(INF, prev_score + delta)
