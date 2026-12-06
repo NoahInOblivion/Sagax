@@ -1,0 +1,14 @@
+services:
+  - type: web
+    name: sagax-arena
+    runtime: docker
+    dockerfilePath: ./Dockerfile
+    plan: free
+    healthCheckPath: /health
+    envVars:
+      - key: SAGAX_HOST
+        value: 0.0.0.0
+      - key: SAGAX_WORKERS
+        value: "1"
+      - key: SAGAX_ADMIN_TOKEN
+        generateValue: true

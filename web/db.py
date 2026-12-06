@@ -223,3 +223,28 @@ class ArenaDB:
             recent = [dict(r) for r in recent_rows]
 
         return {"standings": standings, "me": me_summary, "recent": recent}
+
+    def export_pgns(self, losses_only: bool = False) -> tuple[str, dict]:
+        """Return concatenated Chess960 PGNs and summary stats for offline analysis."""
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT ranked, player_points, pgn FROM games ORDER BY created_at ASC"
+            ).fetchall()
+
+        total = len(rows)
+        ranked_cnt = sum(1 for r in rows if r["ranked"])
+        h_wins = sum(1 for r in rows if r["player_points"] > 0.9)
+        h_draws = sum(1 for r in rows if 0.1 < r["player_points"] < 0.9)
+        h_losses = sum(1 for r in rows if r["player_points"] < 0)
+        selected = [r["pgn"] for r in rows if (not losses_only or r["player_points"] >= 0.5)]
+        pgn_text = ("\n\n".join(selected) + "\n") if selected else ""
+        stats = {
+            "total": total,
+            "ranked": ranked_cnt,
+            "practice": total - ranked_cnt,
+            "human_wins": h_wins,
+            "human_draws": h_draws,
+            "human_losses": h_losses,
+            "exported": len(selected),
+        }
+        return pgn_text, stats

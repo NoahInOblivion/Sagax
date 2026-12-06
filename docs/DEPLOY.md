@@ -40,10 +40,22 @@ Then run Stockfish diagnostics on those games to see how humans beat or pressure
 
 ---
 
-## Option B — Render.com 24/7 Cloud Fallback (Private GitHub Repo)
+## Option B — Render.com 24/7 Cloud Hosting (Private GitHub Repo)
 
-Use this only if you want a 24/7 URL when your laptop is shut off:
+Deploy continuously when your laptop is off using [render.yaml](file:///home/deus/Projects/Sagax/render.yaml) and [Dockerfile](file:///home/deus/Projects/Sagax/Dockerfile):
+
 1. Confirm `NoahInOblivion/Sagax` is **Private** on GitHub and push the latest `main`.
-2. In Render, click **New + → Web Service**, connect your private `Sagax` repository, and select **Docker** (`Dockerfile` at repo root).
-3. Select the **Free** plan (`$0`) and deploy.
-4. **Caveats on Render Free Tier**: sleeps after 15 minutes idle, and ephemeral disk wipes `data/leaderboard.db` on container restarts.
+2. Sign in to **Render.com** with GitHub:
+   - **Recommended (1-click Blueprint)**: Click **New + → Blueprint**, select your private `Sagax` repository (`render.yaml` is detected automatically with Docker, `plan: free`, `SAGAX_WORKERS=1`, and auto-generated `SAGAX_ADMIN_TOKEN`).
+   - **Or Manual Web Service**: Click **New + → Web Service**, choose **Docker**, pick the **Free** plan, and set env vars `SAGAX_WORKERS=1` and `SAGAX_ADMIN_TOKEN=<your-secret>`.
+3. Once live (Render gives you a permanent `https://sagax-arena.onrender.com` URL):
+   - **Download collected games anytime** (copy `SAGAX_ADMIN_TOKEN` from Render's **Environment** tab):
+     ```bash
+     curl -H "X-Admin-Token: YOUR_TOKEN" "https://YOUR_APP.onrender.com/api/admin/stats"
+     curl -H "X-Admin-Token: YOUR_TOKEN" "https://YOUR_APP.onrender.com/api/admin/pgn" -o data/render_games.pgn
+     curl -H "X-Admin-Token: YOUR_TOKEN" "https://YOUR_APP.onrender.com/api/admin/pgn?losses=1" -o data/render_losses.pgn
+     ```
+   - **Caveats on Render Free Plan (`$0`)**:
+     - Spins down after 15 minutes of inactivity (~30–60s cold wake on the first visit).
+     - Ephemeral disk wipes SQLite (`data/leaderboard.db`) when the container restarts/redeploys, so `curl` your PGNs periodically (or upgrade to Starter `$7/mo` and mount a Persistent Disk at `/app/data` with `SAGAX_DB_PATH=/app/data/leaderboard.db`).
+     - Shared `0.1` CPU searches slightly shallower at `0.25s/move` than your laptop.

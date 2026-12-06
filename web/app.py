@@ -296,6 +296,19 @@ def make_handler(arena: ArenaState):
             except json.JSONDecodeError:
                 return {}
 
+        def _check_admin(self, qs: dict) -> bool:
+            expected = os.environ.get("SAGAX_ADMIN_TOKEN", "").strip()
+            if not expected:
+                self.send_error(404)
+                return False
+            auth_hdr = self.headers.get("Authorization", "")
+            bearer = auth_hdr[7:].strip() if auth_hdr.startswith("Bearer ") else ""
+            supplied = (qs.get("token") or [None])[0] or self.headers.get("X-Admin-Token") or bearer
+            if not supplied or not hmac.compare_digest(supplied.strip(), expected):
+                self._send_json({"error": "Unauthorized"}, code=403)
+                return False
+            return True
+
         def do_GET(self):
             parsed = urlparse(self.path)
             if parsed.path == "/health":
@@ -322,6 +335,26 @@ def make_handler(arena: ArenaState):
                 qs = parse_qs(parsed.query)
                 handle = (qs.get("handle") or [None])[0]
                 self._send_json(arena.db.get_leaderboard(highlight_handle=handle))
+                return
+
+            if parsed.path in ("/api/admin/pgn", "/api/admin/stats"):
+                qs = parse_qs(parsed.query)
+                if not self._check_admin(qs):
+                    return
+                losses_only = ((qs.get("losses") or ["0"])[0] in ("1", "true", "yes"))
+                pgn_text, stats = arena.db.export_pgns(losses_only=losses_only)
+                if parsed.path == "/api/admin/stats":
+                    self._send_json(stats)
+                    return
+                raw = pgn_text.encode("utf-8")
+                fname = "sagax_losses.pgn" if losses_only else "sagax_games.pgn"
+                self.send_response(200)
+                self.send_header("Content-Type", "application/x-chess-pgn; charset=utf-8")
+                self.send_header("Content-Disposition", f'attachment; filename="{fname}"')
+                self.send_header("Content-Length", str(len(raw)))
+                self.send_header("Cache-Control", "no-store")
+                self.end_headers()
+                self.wfile.write(raw)
                 return
 
             self.send_error(404)
