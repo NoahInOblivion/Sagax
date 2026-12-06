@@ -47,6 +47,9 @@ SESSION_TTL_SECS = 1800
 
 
 def _load_or_create_secret(db_path: Path) -> bytes:
+    env_secret = os.environ.get("SAGAX_SESSION_SECRET", "").strip()
+    if env_secret:
+        return env_secret.encode("utf-8")
     secret_file = db_path.parent / ".token_secret"
     secret_file.parent.mkdir(parents=True, exist_ok=True)
     if secret_file.is_file():
@@ -528,7 +531,7 @@ def main():
     pool = EnginePool(size=args.workers)
     arena = ArenaState(db, pool)
     srv = ThreadingHTTPServer((args.host, args.port), make_handler(arena))
-    print(f"Sagax Crowd-Test Arena running on http://{args.host}:{args.port} (workers={pool.size}, db={db.path})")
+    print(f"Sagax Crowd-Test Arena running on http://{args.host}:{args.port} (workers={pool.size}, db={db.backend})")
     try:
         srv.serve_forever()
     except KeyboardInterrupt:

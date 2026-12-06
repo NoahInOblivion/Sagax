@@ -40,22 +40,23 @@ Then run Stockfish diagnostics on those games to see how humans beat or pressure
 
 ---
 
-## Option B — Render.com 24/7 Cloud Hosting (Private GitHub Repo)
+## Option B — Render.com 24/7 Cloud Hosting ($0 Free Tier + Permanent Neon Postgres)
 
-Deploy continuously when your laptop is off using [render.yaml](file:///home/deus/Projects/Sagax/render.yaml) and [Dockerfile](file:///home/deus/Projects/Sagax/Dockerfile):
+Deploy continuously when your laptop is off using [render.yaml](file:///home/deus/Projects/Sagax/render.yaml) and [Dockerfile](file:///home/deus/Projects/Sagax/Dockerfile), backed by a **$0 free PostgreSQL database** so leaderboard scores and PGNs survive Render's 15-minute idle sleep and restarts:
 
-1. Confirm `NoahInOblivion/Sagax` is **Private** on GitHub and push the latest `main`.
-2. Sign in to **Render.com** with GitHub:
-   - **Recommended (1-click Blueprint)**: Click **New + → Blueprint**, select your private `Sagax` repository (`render.yaml` is detected automatically with Docker, `plan: free`, `SAGAX_WORKERS=1`, and auto-generated `SAGAX_ADMIN_TOKEN`).
-   - **Or Manual Web Service**: Click **New + → Web Service**, choose **Docker**, pick the **Free** plan, and set env vars `SAGAX_WORKERS=1` and `SAGAX_ADMIN_TOKEN=<your-secret>`.
-3. Once live (Render gives you a permanent `https://sagax-arena.onrender.com` URL):
-   - **Download collected games anytime** (copy `SAGAX_ADMIN_TOKEN` from Render's **Environment** tab):
+1. **Create a Free Postgres DB on [neon.tech](https://neon.tech)** (takes ~1 minute, `$0` free tier):
+   - Sign in → create a project → copy the **Connection string** (`postgresql://...` with `?sslmode=require`).
+2. **Deploy on Render**:
+   - Confirm `NoahInOblivion/Sagax` is **Private** on GitHub and push `main`.
+   - In Render, click **New + → Blueprint** (or open your existing `sagax-arena` service's **Environment** tab):
+     - Paste your Neon connection string into **`DATABASE_URL`**.
+     - `SAGAX_WORKERS=1`, `SAGAX_ADMIN_TOKEN`, and `SAGAX_SESSION_SECRET` are preconfigured in [render.yaml](file:///home/deus/Projects/Sagax/render.yaml).
+3. **Once live (`https://sagax-arena.onrender.com`)**:
+   - Render logs will print `db=PostgreSQL (DATABASE_URL)` — all players, leaderboard ranks, and Chess960 PGNs now persist permanently even across container sleeps or redeploys.
+   - *(Optional)* Add a free **UptimeRobot** monitor pinging `/health` every 5 min to prevent the 15-min cold-start delay.
+   - **Download collected games anytime**:
      ```bash
-     curl -H "X-Admin-Token: YOUR_TOKEN" "https://YOUR_APP.onrender.com/api/admin/stats"
-     curl -H "X-Admin-Token: YOUR_TOKEN" "https://YOUR_APP.onrender.com/api/admin/pgn" -o data/render_games.pgn
-     curl -H "X-Admin-Token: YOUR_TOKEN" "https://YOUR_APP.onrender.com/api/admin/pgn?losses=1" -o data/render_losses.pgn
+     curl -H "X-Admin-Token: YOUR_ADMIN_TOKEN" "https://YOUR_APP.onrender.com/api/admin/stats"
+     curl -H "X-Admin-Token: YOUR_ADMIN_TOKEN" "https://YOUR_APP.onrender.com/api/admin/pgn" -o data/render_games.pgn
+     curl -H "X-Admin-Token: YOUR_ADMIN_TOKEN" "https://YOUR_APP.onrender.com/api/admin/pgn?losses=1" -o data/render_losses.pgn
      ```
-   - **Caveats on Render Free Plan (`$0`)**:
-     - Spins down after 15 minutes of inactivity (~30–60s cold wake on the first visit).
-     - Ephemeral disk wipes SQLite (`data/leaderboard.db`) when the container restarts/redeploys, so `curl` your PGNs periodically (or upgrade to Starter `$7/mo` and mount a Persistent Disk at `/app/data` with `SAGAX_DB_PATH=/app/data/leaderboard.db`).
-     - Shared `0.1` CPU searches slightly shallower at `0.25s/move` than your laptop.

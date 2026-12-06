@@ -12,3 +12,7 @@ services:
         value: "1"
       - key: SAGAX_ADMIN_TOKEN
         generateValue: true
+      - key: SAGAX_SESSION_SECRET
+        generateValue: true
+      - key: DATABASE_URL
+        sync: false

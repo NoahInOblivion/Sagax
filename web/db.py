@@ -1,6 +1,8 @@
 """
-SQLite persistence for Team Sagax Crowd-Test Arena.
-Stores player handles (with salted PBKDF2-HMAC passcodes) and ranked game outcomes.
+Database persistence for Team Sagax Crowd-Test Arena.
+Uses PostgreSQL when DATABASE_URL is configured (for persistent 24/7 cloud hosting),
+falling back to local WAL SQLite (data/leaderboard.db).
+Stores player handles (with salted PBKDF2-HMAC passcodes) and game records.
 Scoring: Win = +1.0, Draw = +0.5, Loss / Resign = -1.0.
 """
 
@@ -14,56 +16,122 @@ import threading
 import time
 from pathlib import Path
 
+try:
+    import psycopg
+    from psycopg.rows import dict_row
+except ImportError:
+    psycopg = None
+    dict_row = None
+
 ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_DB = ROOT / "data" / "leaderboard.db"
 
 HANDLE_RE = re.compile(r"^[a-zA-Z0-9_-]{2,24}$")
 
+SCHEMA_STATEMENTS = (
+    """
+    CREATE TABLE IF NOT EXISTS players (
+        handle TEXT PRIMARY KEY,
+        display_name TEXT NOT NULL,
+        salt TEXT NOT NULL,
+        pass_hash TEXT NOT NULL,
+        created_at BIGINT NOT NULL
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS games (
+        id TEXT PRIMARY KEY,
+        handle TEXT NOT NULL,
+        position_id INTEGER NOT NULL,
+        player_color TEXT NOT NULL,
+        time_limit DOUBLE PRECISION NOT NULL,
+        ranked INTEGER NOT NULL,
+        result TEXT NOT NULL,
+        termination TEXT NOT NULL,
+        player_points DOUBLE PRECISION NOT NULL,
+        plies INTEGER NOT NULL,
+        pgn TEXT NOT NULL,
+        created_at BIGINT NOT NULL
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_games_handle ON games(handle)",
+    "CREATE INDEX IF NOT EXISTS idx_games_created ON games(created_at DESC)",
+)
+
 
 class ArenaDB:
-    """Thread-safe WAL SQLite store for players and ranked games."""
+    """Thread-safe PostgreSQL / SQLite store for players and Chess960 games."""
 
-    def __init__(self, db_path: Path | str | None = None):
+    def __init__(self, db_path: Path | str | None = None, database_url: str | None = None):
+        env_dsn = os.environ.get("DATABASE_URL", "").strip()
+        raw_dsn = (database_url if database_url is not None else ("" if db_path is not None else env_dsn)).strip()
+        if raw_dsn.startswith("postgres://"):
+            raw_dsn = "postgresql://" + raw_dsn[len("postgres://"):]
+
+        self._dsn = raw_dsn
+        self._is_pg = bool(self._dsn)
         self.path = Path(db_path or os.environ.get("SAGAX_DB_PATH") or DEFAULT_DB)
-        self.path.parent.mkdir(parents=True, exist_ok=True)
         self._lock = threading.RLock()
-        self._conn = sqlite3.connect(str(self.path), check_same_thread=False)
-        self._conn.row_factory = sqlite3.Row
+        self._ph = "%s" if self._is_pg else "?"
+
+        if self._is_pg:
+            if psycopg is None:
+                raise RuntimeError("DATABASE_URL is set, but psycopg is not installed.")
+            self.backend = "PostgreSQL (DATABASE_URL)"
+            self._conn = self._connect_pg()
+        else:
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            self.backend = f"SQLite ({self.path})"
+            self._conn = sqlite3.connect(str(self.path), check_same_thread=False)
+            self._conn.row_factory = sqlite3.Row
+            with self._lock:
+                self._conn.execute("PRAGMA journal_mode=WAL;")
+                self._conn.execute("PRAGMA synchronous=NORMAL;")
+
+        self._init_schema()
+
+    def _connect_pg(self):
+        return psycopg.connect(self._dsn, row_factory=dict_row, connect_timeout=10)
+
+    def _init_schema(self) -> None:
+        def op(conn):
+            for stmt in SCHEMA_STATEMENTS:
+                conn.execute(stmt)
+        self._run(op)
+
+    def _run(self, fn):
         with self._lock:
-            self._conn.execute("PRAGMA journal_mode=WAL;")
-            self._conn.execute("PRAGMA synchronous=NORMAL;")
-            self._conn.executescript(
-                """
-                CREATE TABLE IF NOT EXISTS players (
-                    handle TEXT PRIMARY KEY,
-                    display_name TEXT NOT NULL,
-                    salt TEXT NOT NULL,
-                    pass_hash TEXT NOT NULL,
-                    created_at INTEGER NOT NULL
-                );
-                CREATE TABLE IF NOT EXISTS games (
-                    id TEXT PRIMARY KEY,
-                    handle TEXT NOT NULL,
-                    position_id INTEGER NOT NULL,
-                    player_color TEXT NOT NULL,
-                    time_limit REAL NOT NULL,
-                    ranked INTEGER NOT NULL,
-                    result TEXT NOT NULL,
-                    termination TEXT NOT NULL,
-                    player_points REAL NOT NULL,
-                    plies INTEGER NOT NULL,
-                    pgn TEXT NOT NULL,
-                    created_at INTEGER NOT NULL
-                );
-                CREATE INDEX IF NOT EXISTS idx_games_handle ON games(handle);
-                CREATE INDEX IF NOT EXISTS idx_games_created ON games(created_at DESC);
-                """
-            )
-            self._conn.commit()
+            for attempt in range(2 if self._is_pg else 1):
+                try:
+                    if self._is_pg and getattr(self._conn, "closed", False):
+                        self._conn = self._connect_pg()
+                    res = fn(self._conn)
+                    self._conn.commit()
+                    return res
+                except Exception as exc:
+                    try:
+                        self._conn.rollback()
+                    except Exception:
+                        pass
+                    if (
+                        self._is_pg
+                        and attempt == 0
+                        and isinstance(exc, (psycopg.OperationalError, psycopg.InterfaceError))
+                    ):
+                        try:
+                            self._conn.close()
+                        except Exception:
+                            pass
+                        self._conn = self._connect_pg()
+                        continue
+                    raise
 
     def close(self) -> None:
         with self._lock:
-            self._conn.close()
+            try:
+                self._conn.close()
+            except Exception:
+                pass
 
     @staticmethod
     def _hash_pass(passcode: str, salt: str) -> str:
@@ -78,25 +146,29 @@ class ArenaDB:
             return False, "Passcode must be at least 2 characters."
 
         handle = display.lower()
-        with self._lock:
-            row = self._conn.execute(
-                "SELECT handle, display_name, salt, pass_hash FROM players WHERE handle = ?",
+        ph_mark = self._ph
+
+        def op(conn):
+            row = conn.execute(
+                f"SELECT handle, display_name, salt, pass_hash FROM players WHERE handle = {ph_mark}",
                 (handle,),
             ).fetchone()
             if row is None:
                 salt = secrets.token_hex(16)
                 ph = self._hash_pass(passcode, salt)
-                self._conn.execute(
-                    "INSERT INTO players(handle, display_name, salt, pass_hash, created_at) VALUES (?, ?, ?, ?, ?)",
+                conn.execute(
+                    f"INSERT INTO players(handle, display_name, salt, pass_hash, created_at) "
+                    f"VALUES ({ph_mark}, {ph_mark}, {ph_mark}, {ph_mark}, {ph_mark})",
                     (handle, display, salt, ph, int(time.time())),
                 )
-                self._conn.commit()
                 return True, {"handle": handle, "display_name": display, "is_new": True}
 
             expected = self._hash_pass(passcode, row["salt"])
             if not hmac.compare_digest(expected, row["pass_hash"]):
                 return False, "Incorrect passcode for this handle."
             return True, {"handle": row["handle"], "display_name": row["display_name"], "is_new": False}
+
+        return self._run(op)
 
     def record_game(
         self,
@@ -115,13 +187,17 @@ class ArenaDB:
         """Persist a completed game idempotently."""
         if not handle:
             return
-        with self._lock:
-            self._conn.execute(
-                """
-                INSERT OR IGNORE INTO games
+        ph = self._ph
+        vals = ", ".join([ph] * 12)
+
+        def op(conn):
+            conn.execute(
+                f"""
+                INSERT INTO games
                 (id, handle, position_id, player_color, time_limit, ranked,
                  result, termination, player_points, plies, pgn, created_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                VALUES ({vals})
+                ON CONFLICT (id) DO NOTHING
                 """,
                 (
                     game_id,
@@ -138,13 +214,16 @@ class ArenaDB:
                     int(time.time()),
                 ),
             )
-            self._conn.commit()
+
+        self._run(op)
 
     def get_leaderboard(self, highlight_handle: str | None = None, recent_limit: int = 12) -> dict:
         """Return ranked leaderboard rows, caller summary card, and recent ranked games."""
         norm = highlight_handle.lower() if highlight_handle else None
-        with self._lock:
-            rows = self._conn.execute(
+        ph = self._ph
+
+        def op(conn):
+            rows = conn.execute(
                 """
                 SELECT
                     p.handle,
@@ -157,7 +236,7 @@ class ArenaDB:
                     MIN(CASE WHEN g.player_points > 0.9 THEN g.plies ELSE NULL END) AS best_win_plies
                 FROM players p
                 JOIN games g ON g.handle = p.handle AND g.ranked = 1
-                GROUP BY p.handle
+                GROUP BY p.handle, p.display_name, p.created_at
                 ORDER BY points DESC, wins DESC,
                          COALESCE(best_win_plies, 9999) ASC, games_played ASC, p.created_at ASC
                 """
@@ -190,8 +269,8 @@ class ArenaDB:
                     me_summary = entry
 
             if norm and me_summary is None:
-                p_row = self._conn.execute(
-                    "SELECT handle, display_name FROM players WHERE handle = ?", (norm,)
+                p_row = conn.execute(
+                    f"SELECT handle, display_name FROM players WHERE handle = {ph}", (norm,)
                 ).fetchone()
                 if p_row is not None:
                     me_summary = {
@@ -208,29 +287,31 @@ class ArenaDB:
                         "is_me": True,
                     }
 
-            recent_rows = self._conn.execute(
-                """
+            recent_rows = conn.execute(
+                f"""
                 SELECT g.id, p.display_name, g.position_id, g.player_color,
                        g.result, g.termination, g.player_points, g.plies, g.created_at
                 FROM games g
                 JOIN players p ON p.handle = g.handle
                 WHERE g.ranked = 1
                 ORDER BY g.created_at DESC
-                LIMIT ?
+                LIMIT {ph}
                 """,
                 (recent_limit,),
             ).fetchall()
             recent = [dict(r) for r in recent_rows]
+            return {"standings": standings, "me": me_summary, "recent": recent}
 
-        return {"standings": standings, "me": me_summary, "recent": recent}
+        return self._run(op)
 
     def export_pgns(self, losses_only: bool = False) -> tuple[str, dict]:
         """Return concatenated Chess960 PGNs and summary stats for offline analysis."""
-        with self._lock:
-            rows = self._conn.execute(
+        def op(conn):
+            return conn.execute(
                 "SELECT ranked, player_points, pgn FROM games ORDER BY created_at ASC"
             ).fetchall()
 
+        rows = self._run(op)
         total = len(rows)
         ranked_cnt = sum(1 for r in rows if r["ranked"])
         h_wins = sum(1 for r in rows if r["player_points"] > 0.9)
