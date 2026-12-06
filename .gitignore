@@ -8,8 +8,10 @@ __pycache__/
 # Local Stockfish binaries (never committed or submitted)
 .bin/
 
-# Runtime arena database & token secret
+# Runtime arena database, token secret & hidden env secrets
 data/
+.secrets.txt
+.env*
 
 # Frontend dependencies
 web/frontend/node_modules/
