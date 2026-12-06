@@ -237,8 +237,11 @@ class ArenaDB:
                 FROM players p
                 JOIN games g ON g.handle = p.handle AND g.ranked = 1
                 GROUP BY p.handle, p.display_name, p.created_at
-                ORDER BY points DESC, wins DESC,
-                         COALESCE(best_win_plies, 9999) ASC, games_played ASC, p.created_at ASC
+                ORDER BY COALESCE(SUM(g.player_points), 0.0) DESC,
+                         SUM(CASE WHEN g.player_points > 0.9 THEN 1 ELSE 0 END) DESC,
+                         COALESCE(MIN(CASE WHEN g.player_points > 0.9 THEN g.plies ELSE NULL END), 9999) ASC,
+                         COUNT(g.id) ASC,
+                         p.created_at ASC
                 """
             ).fetchall()
 
