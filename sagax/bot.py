@@ -13,13 +13,10 @@ Architecture overview:
   4. Persistent Transposition Table (262,144 slots, mate-distance normalized,
      depth-protected at QS), Static Eval Cache (65,536 slots), and Pawn-King
      Hash Table (16,384 slots).
-  5. Staged Move Ordering: integer move-key matching + bitboard capture checks,
-     tuple-key sort without Python lambda overhead, TT Move -> Winning/Equal
-     Captures (Lazy SEE + MVV-LVA) -> Q/N Promotions -> 2 Killer Moves ->
-     Countermove -> History (+ Malus) -> Deferred Losing Captures.
-  6. Selective Search: Check & Pawn-to-7th Extensions, IIR, TT-bound refined
-     eval bounds for RFP/Razoring/NMP, Null Move Pruning (non-pawn zugzwang guard),
-     Futility, LMP, LMR, and guarded insufficient-material / 50-move checks.
+  5. Lazy Staged Move Gen: TT move -> SEE>=0 captures & Q/N promos -> Killers &
+     countermove -> remaining quiets (LMP/Futility before is_legal) -> losing caps.
+  6. Selective Search & Extensions: Check & Recapture (capped), Pawn-to-7th,
+     IIR, TT-refined RFP/Razoring/NMP, Futility, LMP, LMR, guarded draw rules.
   7. Quiescence Search: TT Probe/Store (qs_ply <= 2), Stand-pat, Pseudo-legal
      delta/SEE filtering before legality checks, plus to_mask-filtered
      1st-ply safe quiet checks.
@@ -1461,6 +1458,101 @@ class _Searcher:
             _tt_store(qs_key, 0, TT_EXACT if alpha > orig_alpha else TT_UPPER, alpha, qs_best_move, ply)
         return alpha
 
+    def _staged_moves(self, ply: int, prev_move: chess.Move | None, tt_move: chess.Move | None, tt_id: int):
+        """Lazy staged move gen: good caps -> killers/CM -> quiets -> losing caps."""
+        b = self.board
+        if not self.is_standard:
+            moves = [m for m in b.legal_moves if _move_id(m) != tt_id] if tt_id != -1 else list(b.legal_moves)
+            for _, m in self._order_moves(moves, None if tt_id != -1 else tt_move, ply, prev_move):
+                is_q = m.drop is None and not b.is_capture(m) and m.promotion is None
+                yield (2 if is_q else 1), m, 0, is_q
+            return
+
+        opp_occ = b.occupied_co[not b.turn]
+        ep_sq = b.ep_square
+        pawns = b.pawns
+
+        caps: list[tuple[int, int, chess.Move, int, int]] = []
+        idx = 0
+        for m in b.generate_pseudo_legal_captures():
+            pr = m.promotion
+            if pr in (chess.ROOK, chess.BISHOP):
+                continue
+            fs, ts = m.from_square, m.to_square
+            if (fs | (ts << 6) | ((pr or 0) << 12)) == tt_id:
+                continue
+            vic = b.piece_type_at(ts)
+            v_val = SEE_VALUES[vic] if vic is not None else 100
+            att = b.piece_type_at(fs)
+            a_val = SEE_VALUES[att] if att is not None else 100
+            caps.append((v_val * 10 - a_val + (SEE_VALUES[pr] if pr else 0), -idx, m, v_val, a_val))
+            idx += 1
+
+        rank7_pawns = pawns & (chess.BB_RANK_7 if b.turn else chess.BB_RANK_2)
+        if rank7_pawns:
+            for m in b.generate_pseudo_legal_moves(from_mask=rank7_pawns, to_mask=~b.occupied):
+                pr = m.promotion
+                if pr in (chess.QUEEN, chess.KNIGHT) and (m.from_square | (m.to_square << 6) | (pr << 12)) != tt_id:
+                    pv = SEE_VALUES[pr]
+                    caps.append((1_500_000 + pv, -idx, m, pv - 100, 100))
+                    idx += 1
+
+        losing_caps: list[tuple[chess.Move, int]] = []
+        if caps:
+            if len(caps) > 1:
+                caps.sort(reverse=True)
+            for _, _, m, v_val, a_val in caps:
+                if a_val > v_val and _see(b, m) < 0:
+                    losing_caps.append((m, v_val))
+                    continue
+                if b.is_legal(m):
+                    yield 1, m, v_val, False
+
+        k0, k1 = self.killers[ply] if ply < MAX_PLY else (None, None)
+        cm = self.countermoves[prev_move.from_square][prev_move.to_square] if prev_move is not None else None
+        seen_k0 = seen_k1 = seen_cm = -1
+        for slot, km in enumerate((k0, k1, cm)):
+            if km is None or km.promotion is not None:
+                continue
+            fs, ts = km.from_square, km.to_square
+            mid = fs | (ts << 6)
+            if mid == tt_id or mid == seen_k0 or mid == seen_k1:
+                continue
+            if ((opp_occ >> ts) & 1) or (ep_sq == ts and ((pawns >> fs) & 1)):
+                continue
+            if b.is_pseudo_legal(km):
+                if slot == 0:
+                    seen_k0 = mid
+                elif slot == 1:
+                    seen_k1 = mid
+                else:
+                    seen_cm = mid
+                if b.is_legal(km):
+                    yield 2, km, 0, True
+
+        hist_side = self.history[int(b.turn)]
+        quiet_scored: list[tuple[int, int, chess.Move]] = []
+        for q_idx, m in enumerate(b.generate_pseudo_legal_moves()):
+            if m.promotion is not None:
+                continue
+            fs, ts = m.from_square, m.to_square
+            if ((opp_occ >> ts) & 1) or (ep_sq == ts and ((pawns >> fs) & 1)):
+                continue
+            mid = fs | (ts << 6)
+            if mid == tt_id or mid == seen_k0 or mid == seen_k1 or mid == seen_cm:
+                continue
+            quiet_scored.append((hist_side[fs][ts], -q_idx, m))
+
+        if quiet_scored:
+            if len(quiet_scored) > 1:
+                quiet_scored.sort(reverse=True)
+            for _, _, m in quiet_scored:
+                yield 3, m, 0, True
+
+        for m, v_val in losing_caps:
+            if b.is_legal(m):
+                yield 4, m, v_val, False
+
     def negamax(
         self,
         depth: int,
@@ -1469,6 +1561,9 @@ class _Searcher:
         ply: int,
         prev_move: chess.Move | None,
         allow_null: bool,
+        exts: int = 0,
+        recap_sq: int = -1,
+        recap_val: int = 0,
     ) -> int:
         self._check_time()
         b = self.board
@@ -1513,8 +1608,9 @@ class _Searcher:
                     return tt_hit_val
 
         in_check = b.is_check()
-        if in_check and ply < MAX_PLY - 4:
+        if in_check and ply < MAX_PLY - 4 and exts < 6:
             depth += 1
+            exts += 1
 
         if depth <= 0 or ply >= MAX_PLY - 1:
             return self._quiescence(alpha, beta, ply, 0)
@@ -1556,13 +1652,12 @@ class _Searcher:
                 r = 2 + (1 if depth >= 6 else 0)
                 b.push(chess.Move.null())
                 try:
-                    null_score = -self.negamax(depth - 1 - r, -beta, -beta + 1, ply + 1, None, False)
+                    null_score = -self.negamax(depth - 1 - r, -beta, -beta + 1, ply + 1, None, False, exts, -1, 0)
                 finally:
                     b.pop()
                 if null_score >= beta:
                     return beta if null_score > MATE_THRESHOLD else null_score
 
-        # --- TT-First Move Execution (Skip legal_moves + ordering on TT cutoffs) ---
         opp_occ = b.occupied_co[not b.turn]
         ep_sq = b.ep_square
         pawns = b.pawns
@@ -1570,9 +1665,11 @@ class _Searcher:
         best_score = -INF
         best_move: chess.Move | None = None
         quiet_searched: list[chess.Move] = []
+        moves_tried = 0
         tried_tt_id = -1
 
-        if ply > 0 and tt_move is not None and b.is_legal(tt_move):
+        # Stage 1: TT Hash Move
+        if ply > 0 and tt_move is not None and b.is_pseudo_legal(tt_move) and b.is_legal(tt_move):
             tried_tt_id = _move_id(tt_move)
             if self.is_standard:
                 tt_cap = bool((opp_occ >> tt_move.to_square) & 1) or (
@@ -1580,24 +1677,17 @@ class _Searcher:
                 )
             else:
                 tt_cap = b.is_capture(tt_move)
-            tt_quiet = (tt_move.drop is None) and (not tt_cap) and (tt_move.promotion is None)
-            tt_ext = (
-                1
-                if (
-                    self.is_standard
-                    and ply < MAX_PLY - 6
-                    and tt_move.promotion is None
-                    and (tt_move.to_square >> 3) in (1, 6)
-                    and bool((pawns >> tt_move.from_square) & 1)
-                )
-                else 0
-            )
+            tt_quiet = tt_move.drop is None and not tt_cap and tt_move.promotion is None
+            tt_v_val = (SEE_VALUES[b.piece_type_at(tt_move.to_square)] if b.piece_type_at(tt_move.to_square) is not None else 100) if tt_cap else 0
+            tt_ext = 1 if (self.is_standard and ((ply < MAX_PLY - 6 and tt_move.promotion is None and (tt_move.to_square >> 3) in (1, 6) and ((pawns >> tt_move.from_square) & 1)) or (exts < 6 and tt_cap and tt_move.promotion is None and tt_move.to_square == recap_sq and abs(tt_v_val - recap_val) <= 95))) else 0
+            c_rsq = tt_move.to_square if (tt_cap and tt_move.promotion is None) else -1
             b.push(tt_move)
             try:
-                score = -self.negamax(depth - 1 + tt_ext, -beta, -alpha, ply + 1, tt_move, True)
+                score = -self.negamax(depth - 1 + tt_ext, -beta, -alpha, ply + 1, tt_move, True, exts + tt_ext, c_rsq, tt_v_val if c_rsq != -1 else 0)
             finally:
                 b.pop()
 
+            moves_tried = 1
             best_score = score
             best_move = tt_move
             if score >= beta:
@@ -1616,89 +1706,43 @@ class _Searcher:
             if tt_quiet:
                 quiet_searched.append(tt_move)
 
-        # --- Move Generation & Terminal Detection ---
-        moves = list(b.legal_moves)
-        if not moves:
-            if not self.is_standard:
-                outcome = b.outcome()
-                if outcome is not None and outcome.winner == b.turn:
-                    return MATE_SCORE - ply
-                if outcome is not None and outcome.winner is None:
-                    return self._draw_score()
-            return (-MATE_SCORE + ply) if in_check else 0
-
-        if tried_tt_id != -1:
-            rem_moves = [m for m in moves if _move_id(m) != tried_tt_id]
-            ordered = self._order_moves(rem_moves, None, ply, prev_move)
-        else:
-            if tt_move is not None and tt_move not in moves:
-                tt_move = None
-            ordered = self._order_moves(moves, tt_move, ply, prev_move)
-            best_move = ordered[0][1]
-
+        # Stage 4 Lazy Quiet Filtering Flags (masks built lazily on first prune hit)
         can_futility = self.is_standard and not is_pv and not in_check and depth <= 3 and alpha < MATE_THRESHOLD
         lmp_limit = (3 + depth * depth) if improving else (2 + depth + (depth * depth) // 2)
         can_lmp = self.is_standard and not is_pv and not in_check and depth <= 3
-
-        # Precompute check-candidate mask once if LMP/Futility may prune quiet moves
-        chk_to_mask = 0
+        chk_to_mask = -1
         chk_ray_mask = 0
-        if can_lmp or can_futility:
-            ek_bb = b.kings & opp_occ
-            if ek_bb:
-                ek_sq = (ek_bb & -ek_bb).bit_length() - 1
-                occ_now = b.occupied
-                chk_to_mask = (
-                    chess.BB_KNIGHT_ATTACKS[ek_sq]
-                    | chess.BB_DIAG_ATTACKS[ek_sq][occ_now & chess.BB_DIAG_MASKS[ek_sq]]
-                    | chess.BB_FILE_ATTACKS[ek_sq][occ_now & chess.BB_FILE_MASKS[ek_sq]]
-                    | chess.BB_RANK_ATTACKS[ek_sq][occ_now & chess.BB_RANK_MASKS[ek_sq]]
-                    | chess.BB_PAWN_ATTACKS[not b.turn][ek_sq]
-                )
-                chk_ray_mask = (
-                    chess.BB_DIAG_MASKS[ek_sq]
-                    | chess.BB_FILE_MASKS[ek_sq]
-                    | chess.BB_RANK_MASKS[ek_sq]
-                )
 
-        losing_caps: list[chess.Move] = []
-        moves_tried = 1 if tried_tt_id != -1 else 0
-        cutoff = False
-
-        for ord_score, move in ordered:
-            # Lazy SEE on uncertain captures (a_val > v_val): defer losing captures after quiets
-            if 1_800_000 <= ord_score < 1_999_999:
-                if _see(b, move) < 0:
-                    losing_caps.append(move)
+        # Stages 2..5 Lazy Execution
+        for kind, move, v_val, is_quiet in self._staged_moves(ply, prev_move, tt_move, tried_tt_id):
+            if kind == 3:
+                if moves_tried > 0 and best_score > -MATE_THRESHOLD and (
+                    (can_lmp and len(quiet_searched) >= lmp_limit) or (can_futility and static_eval + 105 * depth <= alpha)
+                ):
+                    if chk_to_mask < 0:
+                        ek_bb = b.kings & opp_occ
+                        if ek_bb:
+                            ek_sq = (ek_bb & -ek_bb).bit_length() - 1
+                            occ_now = b.occupied
+                            chk_to_mask = (
+                                chess.BB_KNIGHT_ATTACKS[ek_sq]
+                                | chess.BB_DIAG_ATTACKS[ek_sq][occ_now & chess.BB_DIAG_MASKS[ek_sq]]
+                                | chess.BB_FILE_ATTACKS[ek_sq][occ_now & chess.BB_FILE_MASKS[ek_sq]]
+                                | chess.BB_RANK_ATTACKS[ek_sq][occ_now & chess.BB_RANK_MASKS[ek_sq]]
+                                | chess.BB_PAWN_ATTACKS[not b.turn][ek_sq]
+                            )
+                            chk_ray_mask = chess.BB_DIAG_MASKS[ek_sq] | chess.BB_FILE_MASKS[ek_sq] | chess.BB_RANK_MASKS[ek_sq]
+                        else:
+                            chk_to_mask = 0
+                    if not (((1 << move.to_square) & chk_to_mask) or ((1 << move.from_square) & chk_ray_mask)) or not b.is_legal(move) or not b.gives_check(move):
+                        continue
+                elif not b.is_legal(move):
                     continue
 
-            if self.is_standard:
-                is_cap = bool((opp_occ >> move.to_square) & 1) or (
-                    ep_sq == move.to_square and bool((pawns >> move.from_square) & 1)
-                )
-            else:
-                is_cap = b.is_capture(move)
-            is_quiet = (move.drop is None) and (not is_cap) and (move.promotion is None)
-
-            if moves_tried > 0 and is_quiet and best_score > -MATE_THRESHOLD:
-                if can_lmp and len(quiet_searched) >= lmp_limit:
-                    may_chk = bool(((1 << move.to_square) & chk_to_mask) or ((1 << move.from_square) & chk_ray_mask))
-                    if not may_chk or not b.gives_check(move):
-                        continue
-                if can_futility and static_eval + 105 * depth <= alpha:
-                    may_chk = bool(((1 << move.to_square) & chk_to_mask) or ((1 << move.from_square) & chk_ray_mask))
-                    if not may_chk or not b.gives_check(move):
-                        continue
-
-            ext = 0
-            if (
-                self.is_standard
-                and ply < MAX_PLY - 6
-                and move.promotion is None
-                and (move.to_square >> 3) in (1, 6)
-                and bool((pawns >> move.from_square) & 1)
-            ):
-                ext = 1
+            ext = 1 if (self.is_standard and ((ply < MAX_PLY - 6 and move.promotion is None and (move.to_square >> 3) in (1, 6) and ((pawns >> move.from_square) & 1)) or (exts < 6 and not is_quiet and move.promotion is None and move.to_square == recap_sq and abs(v_val - recap_val) <= 95))) else 0
+            c_exts = exts + ext
+            c_rsq = move.to_square if (not is_quiet and move.promotion is None) else -1
+            c_rval = v_val if c_rsq != -1 else 0
 
             idx = moves_tried
             moves_tried += 1
@@ -1706,7 +1750,7 @@ class _Searcher:
             try:
                 next_depth = depth - 1 + ext
                 if idx == 0:
-                    score = -self.negamax(next_depth, -beta, -alpha, ply + 1, move, True)
+                    score = -self.negamax(next_depth, -beta, -alpha, ply + 1, move, True, c_exts, c_rsq, c_rval)
                 else:
                     reduction = 0
                     if (
@@ -1730,11 +1774,13 @@ class _Searcher:
                             reduction += 1
                         reduction = min(max(0, next_depth - 1), reduction)
 
-                    score = -self.negamax(next_depth - reduction, -alpha - 1, -alpha, ply + 1, move, True)
+                    score = -self.negamax(
+                        next_depth - reduction, -alpha - 1, -alpha, ply + 1, move, True, c_exts, c_rsq, c_rval
+                    )
                     if reduction > 0 and score > alpha:
-                        score = -self.negamax(next_depth, -alpha - 1, -alpha, ply + 1, move, True)
+                        score = -self.negamax(next_depth, -alpha - 1, -alpha, ply + 1, move, True, c_exts, c_rsq, c_rval)
                     if is_pv and alpha < score < beta:
-                        score = -self.negamax(next_depth, -beta, -alpha, ply + 1, move, True)
+                        score = -self.negamax(next_depth, -beta, -alpha, ply + 1, move, True, c_exts, c_rsq, c_rval)
             finally:
                 b.pop()
 
@@ -1756,34 +1802,19 @@ class _Searcher:
                             k[0] = move
                         if prev_move is not None:
                             self.countermoves[prev_move.from_square][prev_move.to_square] = move
-                    cutoff = True
                     break
 
             if is_quiet:
                 quiet_searched.append(move)
 
-        # Search deferred losing captures only if no beta cutoff occurred
-        if not cutoff and losing_caps:
-            for move in losing_caps:
-                idx = moves_tried
-                moves_tried += 1
-                b.push(move)
-                try:
-                    if idx == 0:
-                        score = -self.negamax(depth - 1, -beta, -alpha, ply + 1, move, True)
-                    else:
-                        score = -self.negamax(depth - 1, -alpha - 1, -alpha, ply + 1, move, True)
-                        if is_pv and alpha < score < beta:
-                            score = -self.negamax(depth - 1, -beta, -alpha, ply + 1, move, True)
-                finally:
-                    b.pop()
-                if score > best_score:
-                    best_score = score
-                    best_move = move
-                if score > alpha:
-                    alpha = score
-                    if alpha >= beta:
-                        break
+        if moves_tried == 0:
+            if not self.is_standard:
+                outcome = b.outcome()
+                if outcome is not None and outcome.winner == b.turn:
+                    return MATE_SCORE - ply
+                if outcome is not None and outcome.winner is None:
+                    return self._draw_score()
+            return (-MATE_SCORE + ply) if in_check else 0
 
         if best_score >= beta:
             flag = TT_LOWER
