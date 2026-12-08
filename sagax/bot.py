@@ -323,6 +323,15 @@ _pk_mg = [0] * PK_SIZE
 _pk_eg = [0] * PK_SIZE
 _pk_wp = [0] * PK_SIZE
 _pk_bp = [0] * PK_SIZE
+_corr_hist = [[0] * 16384, [0] * 16384]
+
+
+def _update_corr(turn_idx: int, corr_idx: int, depth: int, diff: int) -> None:
+    target = max(-256, min(256, diff)) * 256
+    w = min(depth * depth + 2 * depth, 64)
+    old = _corr_hist[turn_idx][corr_idx]
+    val = (old * (256 - w) + target * w) // 256
+    _corr_hist[turn_idx][corr_idx] = max(-65536, min(65536, val))
 
 # Local aliases for python-chess bitboard tables (avoids module attr lookup in hot loops)
 _BB_FILES = chess.BB_FILES
@@ -1663,12 +1672,17 @@ class _Searcher:
         if tt_move is None and depth >= 4 and not in_check:
             depth -= 1
 
-        # --- Static Eval & Improving Flag (Standard Chess960 Only) ---
+        # --- Static Eval, Pawn-Hash Correction & Improving Flag (Standard Chess960 Only) ---
+        turn_idx = int(b.turn)
+        raw_eval = 0
+        corr_idx = 0
         static_eval = INF
         search_eval = INF
         improving = False
         if self.is_standard and not in_check:
-            static_eval = self._eval_cached(key)
+            raw_eval = self._eval_cached(key)
+            corr_idx = hash((b.pawns & b.occupied_co[True], b.pawns & b.occupied_co[False])) & 0x3FFF
+            static_eval = max(-MATE_THRESHOLD + 1, min(MATE_THRESHOLD - 1, raw_eval + (_corr_hist[turn_idx][corr_idx] >> 8)))
             search_eval = static_eval
             if tt_hit_flag != 0 and abs(tt_hit_val) < MATE_THRESHOLD:
                 if (
@@ -1706,9 +1720,9 @@ class _Searcher:
         opp_occ = b.occupied_co[not b.turn]
         ep_sq = b.ep_square
         pawns = b.pawns
-        turn_idx = int(b.turn)
         best_score = -INF
         best_move: chess.Move | None = None
+        best_is_quiet = True
         quiet_searched: list[chess.Move] = []
         moves_tried = 0
         tried_tt_id = -1
@@ -1742,6 +1756,7 @@ class _Searcher:
             moves_tried = 1
             best_score = score
             best_move = tt_move
+            best_is_quiet = tt_quiet
             if score >= beta:
                 if tt_quiet and ply < MAX_PLY:
                     self._update_history(turn_idx, tt_move, depth * depth)
@@ -1751,6 +1766,8 @@ class _Searcher:
                         k[0] = tt_move
                     if prev_move is not None:
                         self.countermoves[prev_move.from_square][prev_move.to_square] = tt_move
+                if self.is_standard and not in_check and tt_quiet and abs(score) < MATE_THRESHOLD and score > raw_eval:
+                    _update_corr(turn_idx, corr_idx, depth, score - raw_eval)
                 _tt_store(key, depth, TT_LOWER, score, tt_move, ply)
                 return score
             if score > alpha:
@@ -1839,6 +1856,7 @@ class _Searcher:
             if score > best_score:
                 best_score = score
                 best_move = move
+                best_is_quiet = is_quiet
 
             if score > alpha:
                 alpha = score
@@ -1874,6 +1892,18 @@ class _Searcher:
             flag = TT_UPPER
         else:
             flag = TT_EXACT
+        if (
+            self.is_standard
+            and not in_check
+            and abs(best_score) < MATE_THRESHOLD
+            and (best_is_quiet or flag == TT_UPPER)
+            and (
+                flag == TT_EXACT
+                or (flag == TT_LOWER and best_score > raw_eval)
+                or (flag == TT_UPPER and best_score < raw_eval)
+            )
+        ):
+            _update_corr(turn_idx, corr_idx, depth, best_score - raw_eval)
         _tt_store(key, depth, flag, best_score, best_move if flag != TT_UPPER else None, ply)
         return best_score
 
