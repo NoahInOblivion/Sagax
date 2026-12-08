@@ -1095,10 +1095,6 @@ def _evaluate_standard(
     # --- Dynamic King-Zone Attack & Ring Danger ---
     mg -= (w_att_units - b_att_units)
     eg -= (w_att_units - b_att_units) * 6
-    if b_att_cnt >= 2 or b_q_att:
-        eg += (b_att_units * b_att_units * 6) // 16
-    if w_att_cnt >= 2 or w_q_att:
-        eg -= (w_att_units * w_att_units * 6) // 16
 
     mg += (w_ring_press * w_ring_press * 7) // 16 - (b_ring_press * b_ring_press * 7) // 16
     eg += (w_ring_press * w_ring_press * 26) // 16 - (b_ring_press * b_ring_press * 26) // 16
