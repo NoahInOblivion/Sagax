@@ -1160,6 +1160,7 @@ class _Searcher:
 
         self.killers = [[None, None] for _ in range(MAX_PLY)]
         self.history = [[[0] * 64 for _ in range(64)] for _ in range(2)]
+        self.conthist = [[[0] * 64 for _ in range(64)] for _ in range(2)]
         self.countermoves = [[None] * 64 for _ in range(64)]
         self.eval_stack = [INF] * MAX_PLY
 
@@ -1353,13 +1354,18 @@ class _Searcher:
                 checks.append(m)
         return checks
 
-    def _update_history(self, color: int, move: chess.Move, bonus: int) -> None:
+    def _update_history(self, color: int, move: chess.Move, bonus: int, prev_move: chess.Move | None = None) -> None:
         if move.drop is not None:
             return
-        tbl = self.history[color][move.from_square]
-        cur = tbl[move.to_square]
         clamped = max(-16_384, min(16_384, bonus))
-        tbl[move.to_square] = cur + clamped - (cur * abs(clamped)) // 16_384
+        ts = move.to_square
+        tbl = self.history[color][move.from_square]
+        cur = tbl[ts]
+        tbl[ts] = cur + clamped - (cur * abs(clamped)) // 16_384
+        if prev_move is not None and prev_move.drop is None:
+            ctbl = self.conthist[color][prev_move.to_square]
+            ccur = ctbl[ts]
+            ctbl[ts] = ccur + clamped - (ccur * abs(clamped)) // 16_384
 
     def _quiescence(self, alpha: int, beta: int, ply: int, qs_ply: int) -> int:
         self._check_time()
@@ -1477,6 +1483,7 @@ class _Searcher:
     ):
         """Lazy staged move gen: check evasions OR good caps -> killers/CM -> quiets -> losing caps."""
         b = self.board
+        ch_row = self.conthist[int(b.turn)][prev_move.to_square] if (prev_move is not None and prev_move.drop is None) else None
         if in_check:
             k0, k1 = self.killers[ply] if ply < MAX_PLY else (None, None)
             k0_id = _move_id(k0) if k0 is not None else -1
@@ -1507,7 +1514,8 @@ class _Searcher:
                 elif pr is not None:
                     scored.append(((1_500_000 if pr in (chess.QUEEN, chess.KNIGHT) else -2_000_000) + SEE_VALUES[pr], -idx, m, SEE_VALUES[pr] - 100, False))
                 else:
-                    s = 900_000 if mid == k0_id else (800_000 if mid == k1_id else (700_000 if mid == cm_id else hist_side[fs][ts]))
+                    qs = hist_side[fs][ts] + (ch_row[ts] if ch_row is not None else 0)
+                    s = 900_000 if mid == k0_id else (800_000 if mid == k1_id else (700_000 if mid == cm_id else qs))
                     scored.append((s, -idx, m, 0, True))
             if len(scored) > 1:
                 scored.sort(reverse=True)
@@ -1595,7 +1603,8 @@ class _Searcher:
             mid = fs | (ts << 6)
             if mid == tt_id or mid == seen_k0 or mid == seen_k1 or mid == seen_cm:
                 continue
-            quiet_scored.append((hist_side[fs][ts], -q_idx, m))
+            qs = hist_side[fs][ts] + (ch_row[ts] if ch_row is not None else 0)
+            quiet_scored.append((qs, -q_idx, m))
 
         if quiet_scored:
             if len(quiet_scored) > 1:
@@ -1759,7 +1768,7 @@ class _Searcher:
             best_is_quiet = tt_quiet
             if score >= beta:
                 if tt_quiet and ply < MAX_PLY:
-                    self._update_history(turn_idx, tt_move, depth * depth)
+                    self._update_history(turn_idx, tt_move, depth * depth, prev_move)
                     k = self.killers[ply]
                     if k[0] != tt_move:
                         k[1] = k[0]
@@ -1837,9 +1846,11 @@ class _Searcher:
                         if not improving:
                             reduction += 1
                         hist_val = self.history[turn_idx][move.from_square][move.to_square]
-                        if hist_val > 2000:
+                        if prev_move is not None and prev_move.drop is None:
+                            hist_val += self.conthist[turn_idx][prev_move.to_square][move.to_square]
+                        if hist_val > 2500:
                             reduction = max(0, reduction - 1)
-                        elif hist_val < -2000:
+                        elif hist_val < -2500:
                             reduction += 1
                         reduction = min(max(0, next_depth - 1), reduction)
 
@@ -1863,9 +1874,9 @@ class _Searcher:
                 if alpha >= beta:
                     if is_quiet and ply < MAX_PLY:
                         bonus = depth * depth
-                        self._update_history(turn_idx, move, bonus)
+                        self._update_history(turn_idx, move, bonus, prev_move)
                         for qm in quiet_searched:
-                            self._update_history(turn_idx, qm, -bonus)
+                            self._update_history(turn_idx, qm, -bonus, prev_move)
                         k = self.killers[ply]
                         if k[0] != move:
                             k[1] = k[0]
