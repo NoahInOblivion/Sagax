@@ -1458,9 +1458,54 @@ class _Searcher:
             _tt_store(qs_key, 0, TT_EXACT if alpha > orig_alpha else TT_UPPER, alpha, qs_best_move, ply)
         return alpha
 
-    def _staged_moves(self, ply: int, prev_move: chess.Move | None, tt_move: chess.Move | None, tt_id: int):
-        """Lazy staged move gen: good caps -> killers/CM -> quiets -> losing caps."""
+    def _staged_moves(
+        self,
+        ply: int,
+        prev_move: chess.Move | None,
+        tt_move: chess.Move | None,
+        tt_id: int,
+        in_check: bool,
+    ):
+        """Lazy staged move gen: check evasions OR good caps -> killers/CM -> quiets -> losing caps."""
         b = self.board
+        if in_check:
+            k0, k1 = self.killers[ply] if ply < MAX_PLY else (None, None)
+            k0_id = _move_id(k0) if k0 is not None else -1
+            k1_id = _move_id(k1) if k1 is not None else -1
+            cm = self.countermoves[prev_move.from_square][prev_move.to_square] if prev_move is not None else None
+            cm_id = _move_id(cm) if cm is not None else -1
+            hist_side = self.history[int(b.turn)]
+            opp_occ = b.occupied_co[not b.turn]
+            ep_sq = b.ep_square
+            pawns = b.pawns
+            is_std = self.is_standard
+            scored: list[tuple[int, int, chess.Move, int, bool]] = []
+            for idx, m in enumerate(b.generate_legal_moves()):
+                mid = _move_id(m)
+                if mid == tt_id:
+                    continue
+                if m.drop is not None:
+                    scored.append((400_000 + SEE_VALUES[m.drop], -idx, m, 0, False))
+                    continue
+                fs, ts, pr = m.from_square, m.to_square, m.promotion
+                is_cap = (bool((opp_occ >> ts) & 1) or (ep_sq == ts and bool((pawns >> fs) & 1))) if is_std else b.is_capture(m)
+                if is_cap:
+                    vic = b.piece_type_at(ts)
+                    v_val = SEE_VALUES[vic] if vic is not None else 100
+                    att = b.piece_type_at(fs)
+                    a_val = SEE_VALUES[att] if att is not None else 100
+                    scored.append((2_000_000 + v_val * 10 - a_val + (SEE_VALUES[pr] if pr else 0), -idx, m, v_val, False))
+                elif pr is not None:
+                    scored.append(((1_500_000 if pr in (chess.QUEEN, chess.KNIGHT) else -2_000_000) + SEE_VALUES[pr], -idx, m, SEE_VALUES[pr] - 100, False))
+                else:
+                    s = 900_000 if mid == k0_id else (800_000 if mid == k1_id else (700_000 if mid == cm_id else hist_side[fs][ts]))
+                    scored.append((s, -idx, m, 0, True))
+            if len(scored) > 1:
+                scored.sort(reverse=True)
+            for _, _, m, v_val, is_q in scored:
+                yield (2 if is_q else 1), m, v_val, is_q
+            return
+
         if not self.is_standard:
             moves = [m for m in b.legal_moves if _move_id(m) != tt_id] if tt_id != -1 else list(b.legal_moves)
             for _, m in self._order_moves(moves, None if tt_id != -1 else tt_move, ply, prev_move):
@@ -1532,11 +1577,11 @@ class _Searcher:
 
         hist_side = self.history[int(b.turn)]
         quiet_scored: list[tuple[int, int, chess.Move]] = []
-        for q_idx, m in enumerate(b.generate_pseudo_legal_moves()):
+        for q_idx, m in enumerate(b.generate_pseudo_legal_moves(to_mask=~opp_occ)):
             if m.promotion is not None:
                 continue
             fs, ts = m.from_square, m.to_square
-            if ((opp_occ >> ts) & 1) or (ep_sq == ts and ((pawns >> fs) & 1)):
+            if ep_sq == ts and ((pawns >> fs) & 1):
                 continue
             mid = fs | (ts << 6)
             if mid == tt_id or mid == seen_k0 or mid == seen_k1 or mid == seen_cm:
@@ -1679,7 +1724,14 @@ class _Searcher:
                 tt_cap = b.is_capture(tt_move)
             tt_quiet = tt_move.drop is None and not tt_cap and tt_move.promotion is None
             tt_v_val = (SEE_VALUES[b.piece_type_at(tt_move.to_square)] if b.piece_type_at(tt_move.to_square) is not None else 100) if tt_cap else 0
-            tt_ext = 1 if (self.is_standard and ((ply < MAX_PLY - 6 and tt_move.promotion is None and (tt_move.to_square >> 3) in (1, 6) and ((pawns >> tt_move.from_square) & 1)) or (exts < 6 and tt_cap and tt_move.promotion is None and tt_move.to_square == recap_sq and abs(tt_v_val - recap_val) <= 95))) else 0
+            tt_ext = 0
+            if self.is_standard and exts < 6 and tt_move.promotion is None:
+                if ply < MAX_PLY - 6 and (tt_move.to_square >> 3) in (1, 6) and ((pawns >> tt_move.from_square) & 1):
+                    tt_ext = 1
+                elif tt_cap and tt_move.to_square == recap_sq and abs(tt_v_val - recap_val) <= 95:
+                    att_t = b.piece_type_at(tt_move.from_square)
+                    if (SEE_VALUES[att_t] if att_t is not None else 100) <= tt_v_val or _see(b, tt_move) >= 0:
+                        tt_ext = 1
             c_rsq = tt_move.to_square if (tt_cap and tt_move.promotion is None) else -1
             b.push(tt_move)
             try:
@@ -1714,7 +1766,7 @@ class _Searcher:
         chk_ray_mask = 0
 
         # Stages 2..5 Lazy Execution
-        for kind, move, v_val, is_quiet in self._staged_moves(ply, prev_move, tt_move, tried_tt_id):
+        for kind, move, v_val, is_quiet in self._staged_moves(ply, prev_move, tt_move, tried_tt_id, in_check):
             if kind == 3:
                 if moves_tried > 0 and best_score > -MATE_THRESHOLD and (
                     (can_lmp and len(quiet_searched) >= lmp_limit) or (can_futility and static_eval + 105 * depth <= alpha)
@@ -1739,7 +1791,7 @@ class _Searcher:
                 elif not b.is_legal(move):
                     continue
 
-            ext = 1 if (self.is_standard and ((ply < MAX_PLY - 6 and move.promotion is None and (move.to_square >> 3) in (1, 6) and ((pawns >> move.from_square) & 1)) or (exts < 6 and not is_quiet and move.promotion is None and move.to_square == recap_sq and abs(v_val - recap_val) <= 95))) else 0
+            ext = 1 if (self.is_standard and exts < 6 and move.promotion is None and ((ply < MAX_PLY - 6 and (move.to_square >> 3) in (1, 6) and ((pawns >> move.from_square) & 1)) or (kind != 4 and not is_quiet and move.to_square == recap_sq and abs(v_val - recap_val) <= 95))) else 0
             c_exts = exts + ext
             c_rsq = move.to_square if (not is_quiet and move.promotion is None) else -1
             c_rval = v_val if c_rsq != -1 else 0
@@ -1822,7 +1874,7 @@ class _Searcher:
             flag = TT_UPPER
         else:
             flag = TT_EXACT
-        _tt_store(key, depth, flag, best_score, best_move, ply)
+        _tt_store(key, depth, flag, best_score, best_move if flag != TT_UPPER else None, ply)
         return best_score
 
 
