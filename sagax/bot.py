@@ -1844,21 +1844,35 @@ def get_move(board: chess.Board, time_limit: float) -> chess.Move:
     _tt_generation = (_tt_generation + 1) & 0xFF
     is_standard = type(board) is chess.Board
 
-    replay_overhead = min(0.025, 0.00015 * len(board.move_stack))
-    usable = max(0.015, time_limit * 0.75 - 0.008 - replay_overhead)
+    last_to = board.move_stack[-1].to_square if board.move_stack else -1
+    replay_overhead = min(0.020, 0.00010 * len(board.move_stack))
+    usable = max(0.015, time_limit * 0.84 - 0.004 - replay_overhead)
     hard_deadline = start_t + usable
-    base_soft = start_t + usable * 0.58
-    ext_soft = start_t + usable * 0.72
+    base_soft = start_t + usable * 0.80
+    ext_soft = start_t + usable * 0.92
+    obvious_soft = start_t + usable * 0.65
 
     searcher = _Searcher(board, hard_deadline, is_standard)
     best_move = legal_moves[0]
     prev_score = 0
     unstable = False
+    same_best = 0
 
     try:
         for depth in range(1, 32):
             if depth > 1:
-                deadline_now = ext_soft if unstable else base_soft
+                if unstable:
+                    deadline_now = ext_soft
+                elif (
+                    depth >= 6
+                    and same_best >= 4
+                    and last_to != -1
+                    and best_move.to_square == last_to
+                    and board.is_capture(best_move)
+                ):
+                    deadline_now = obvious_soft
+                else:
+                    deadline_now = base_soft
                 if time.perf_counter() >= deadline_now:
                     break
 
@@ -1878,6 +1892,7 @@ def get_move(board: chess.Board, time_limit: float) -> chess.Move:
 
             prev_iter_move = best_move
             prev_iter_score = prev_score
+            had_fail_low = False
 
             while True:
                 cur_alpha = alpha
@@ -1907,6 +1922,7 @@ def get_move(board: chess.Board, time_limit: float) -> chess.Move:
                             cur_alpha = score
 
                 if cur_best_score <= alpha and alpha > -INF:
+                    had_fail_low = True
                     delta *= 3
                     beta = (alpha + beta) // 2
                     alpha = -INF if delta > 800 else max(-INF, prev_score - delta)
@@ -1930,12 +1946,13 @@ def get_move(board: chess.Board, time_limit: float) -> chess.Move:
                     continue
                 break
 
+            same_best = (same_best + 1) if (depth >= 2 and best_move == prev_iter_move) else 1
             unstable = (depth >= 2) and (
-                best_move != prev_iter_move or (prev_score - prev_iter_score) < -35
+                had_fail_low or best_move != prev_iter_move or (prev_score - prev_iter_score) < -35
             )
             _tt_store(key, depth, TT_EXACT, prev_score, best_move, 0)
 
-            if abs(prev_score) >= MATE_THRESHOLD:
+            if prev_score >= MATE_THRESHOLD or (depth >= 6 and prev_score <= -MATE_THRESHOLD):
                 break
 
     except _SearchTimeout:
