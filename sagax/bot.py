@@ -1,5 +1,5 @@
 """
-Sagax (Draft 11) - Chess960 Engine for Chessbot League 2026 (Quant Club, IIT Bombay)
+Sagax (Draft 12) - Chess960 Engine for Chessbot League 2026 (Quant Club, IIT Bombay)
 
 Single-file Python 3.11 engine built strictly on python-chess rules
 (legal_moves, push, pop, outcome, is_repetition, is_fifty_moves).
@@ -13,8 +13,9 @@ Architecture overview:
   4. Persistent Transposition Table (262,144 slots, mate-distance normalized,
      depth-protected at QS), Static Eval Cache (65,536 slots), and Pawn-Hash
      Eval Correction History (16,384 slots).
-  5. Lazy Staged Move Gen: TT move -> SEE>=0 captures & Q/N promos -> Killers &
-     countermove -> remaining quiets (LMP/Futility before is_legal) -> losing caps.
+  5. Lazy Staged Move Gen: TT move -> caphist/SEE>=0 captures & Q/N promos ->
+     Killers & CM -> remaining quiets (LMP/Futility/HistPrune pre-legal + SEE)
+     -> losing caps (SEE/caphist pruned).
   6. Selective Search & Extensions: Check & Recapture (capped), Pawn-to-7th,
      IIR, TT-refined RFP/Razoring/NMP, Futility, LMP, LMR, guarded draw rules.
   7. Quiescence Search: TT Probe/Store (qs_ply <= 2), Stand-pat, Pseudo-legal
@@ -344,6 +345,7 @@ class _Searcher:
     self.killers = [[None, None] for _ in range(MAX_PLY)]
     self.history = [[[0] * 64 for _ in range(64)] for _ in range(2)]
     self.conthist = [[[0] * 64 for _ in range(64)] for _ in range(2)]
+    self.caphist = [[[0] * 64 for _ in range(6)] for _ in range(2)]
     self.countermoves = [[None] * 64 for _ in range(64)]
     self.eval_stack = [INF] * MAX_PLY
 
@@ -660,18 +662,25 @@ class _Searcher:
         checks.append(m)
     return checks
 
+  @staticmethod
+  def _damp_hist(tbl: list[int], sq: int, bonus: int) -> None:
+    clamped = max(-16_384, min(16_384, bonus))
+    cur = tbl[sq]
+    tbl[sq] = cur + clamped - (cur * abs(clamped)) // 16_384
+
   def _update_history(self, color: int, move: chess.Move, bonus: int, prev_move: chess.Move | None = None) -> None:
     if move.drop is not None:
       return
-    clamped = max(-16_384, min(16_384, bonus))
     ts = move.to_square
-    tbl = self.history[color][move.from_square]
-    cur = tbl[ts]
-    tbl[ts] = cur + clamped - (cur * abs(clamped)) // 16_384
+    self._damp_hist(self.history[color][move.from_square], ts, bonus)
     if prev_move is not None and prev_move.drop is None:
-      ctbl = self.conthist[color][prev_move.to_square]
-      ccur = ctbl[ts]
-      ctbl[ts] = ccur + clamped - (ccur * abs(clamped)) // 16_384
+      self._damp_hist(self.conthist[color][prev_move.to_square], ts, bonus)
+
+  def _update_caphist(self, color: int, move: chess.Move, bonus: int) -> None:
+    if move.drop is not None:
+      return
+    vic = self.board.piece_type_at(move.to_square)
+    self._damp_hist(self.caphist[color][(vic - 1) if vic is not None else 0], move.to_square, bonus)
 
   def _quiescence(self, alpha: int, beta: int, ply: int, qs_ply: int) -> int:
     self._check_time()
@@ -845,7 +854,8 @@ class _Searcher:
     ep_sq = b.ep_square
     pawns = b.pawns
 
-    caps: list[tuple[int, int, chess.Move, int, int]] = []
+    cap_hist = self.caphist[int(b.turn)]
+    caps: list[tuple[int, int, chess.Move, int, int, int]] = []
     idx = 0
     for m in b.generate_pseudo_legal_captures():
       pr = m.promotion
@@ -858,7 +868,8 @@ class _Searcher:
       v_val = SEE_VALUES[vic] if vic is not None else 100
       att = b.piece_type_at(fs)
       a_val = SEE_VALUES[att] if att is not None else 100
-      caps.append((v_val * 10 - a_val + (SEE_VALUES[pr] if pr else 0), -idx, m, v_val, a_val))
+      ch_v = cap_hist[(vic - 1) if vic is not None else 0][ts]
+      caps.append((v_val * 10 - a_val + (SEE_VALUES[pr] if pr else 0) + (ch_v >> 4), -idx, m, v_val, a_val, ch_v))
       idx += 1
 
     rank7_pawns = pawns & (chess.BB_RANK_7 if b.turn else chess.BB_RANK_2)
@@ -867,18 +878,19 @@ class _Searcher:
         pr = m.promotion
         if pr in (chess.QUEEN, chess.KNIGHT) and (m.from_square | (m.to_square << 6) | (pr << 12)) != tt_id:
           pv = SEE_VALUES[pr]
-          caps.append((1_500_000 + pv, -idx, m, pv - 100, 100))
+          ch_v = cap_hist[0][m.to_square]
+          caps.append((1_500_000 + pv + (ch_v >> 4), -idx, m, pv - 100, 100, ch_v))
           idx += 1
 
     losing_caps: list[tuple[chess.Move, int, int]] = []
     if caps:
       if len(caps) > 1:
         caps.sort(reverse=True)
-      for _, _, m, v_val, a_val in caps:
+      for _, _, m, v_val, a_val, ch_v in caps:
         if a_val > v_val:
           see_val = _see(b, m)
           if see_val < 0:
-            losing_caps.append((m, v_val, see_val))
+            losing_caps.append((m, v_val, see_val + (ch_v >> 6)))
             continue
         if b.is_legal(m):
           yield 1, m, v_val, False, 0
@@ -1047,6 +1059,7 @@ class _Searcher:
     best_move: chess.Move | None = None
     best_is_quiet = True
     quiet_searched: list[chess.Move] = []
+    caps_searched: list[chess.Move] = []
     moves_tried = 0
     tried_tt_id = -1
 
@@ -1091,6 +1104,8 @@ class _Searcher:
             k[0] = tt_move
           if prev_move is not None:
             self.countermoves[prev_move.from_square][prev_move.to_square] = tt_move
+        elif tt_cap and self.is_standard:
+          self._update_caphist(turn_idx, tt_move, depth * depth * 16)
         if self.is_standard and not in_check and tt_quiet and abs(score) < MATE_THRESHOLD and score > raw_eval:
           _update_corr(turn_idx, corr_idx, depth, score - raw_eval)
         _tt_store(key, depth, TT_LOWER, score, tt_move, ply)
@@ -1099,6 +1114,8 @@ class _Searcher:
         alpha = score
       if tt_quiet:
         quiet_searched.append(tt_move)
+      elif tt_cap and self.is_standard:
+        caps_searched.append(tt_move)
 
     # Stage 4 Lazy Quiet Filtering Flags (masks built lazily on first prune hit)
     can_non_pv = self.is_standard and not is_pv and not in_check
@@ -1218,10 +1235,17 @@ class _Searcher:
               k[0] = move
             if prev_move is not None:
               self.countermoves[prev_move.from_square][prev_move.to_square] = move
+          elif not is_quiet and self.is_standard:
+            cbonus = depth * depth * 16
+            self._update_caphist(turn_idx, move, cbonus)
+            for cm in caps_searched:
+              self._update_caphist(turn_idx, cm, -cbonus)
           break
 
       if is_quiet:
         quiet_searched.append(move)
+      elif self.is_standard:
+        caps_searched.append(move)
 
     if moves_tried == 0:
       if not self.is_standard:
@@ -1400,7 +1424,7 @@ if __name__ == "__main__":
   import random
 
   bot_bytes = os.path.getsize(__file__)
-  print(f"Sagax Draft 11 self-check: file={bot_bytes:,} bytes (<= 99,500), import={_IMPORT_ELAPSED:.4f}s (< 5.0s)")
+  print(f"Sagax Draft 12 self-check: file={bot_bytes:,} bytes (<= 99,500), import={_IMPORT_ELAPSED:.4f}s (< 5.0s)")
   rng = random.Random(2026)
   test_ids = [rng.randint(0, 959) for _ in range(5)]
 
