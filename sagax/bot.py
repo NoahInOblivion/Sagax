@@ -922,8 +922,8 @@ class _Searcher:
     if quiet_scored:
       if len(quiet_scored) > 1:
         quiet_scored.sort(reverse=True)
-      for _, _, m in quiet_scored:
-        yield 3, m, 0, True, 0
+      for qs, _, m in quiet_scored:
+        yield 3, m, 0, True, qs
 
     for m, v_val, see_val in losing_caps:
       if b.is_legal(m):
@@ -1022,7 +1022,7 @@ class _Searcher:
 
     # --- Pre-Move Pruning ---
     if self.is_standard and not in_check and not is_pv:
-      rfp_margin = (85 if improving else 65) * depth
+      rfp_margin = (75 if improving else 55) * depth
       if depth <= 5 and search_eval - rfp_margin >= beta:
         return search_eval
 
@@ -1105,6 +1105,7 @@ class _Searcher:
     can_futility = can_non_pv and depth <= 3 and alpha < MATE_THRESHOLD
     lmp_limit = (3 + depth * depth) if improving else (2 + depth + (depth * depth) // 2)
     can_lmp = can_non_pv and depth <= 3
+    hist_prune_lim = -2500 * depth
     can_q_see = can_non_pv and depth <= 4
     q_see_lim = -35 * depth * depth
     chk_to_mask = -1
@@ -1130,13 +1131,13 @@ class _Searcher:
       return bool(((1 << mv.to_square) & chk_to_mask) or ((1 << mv.from_square) & chk_ray_mask))
 
     # Stages 2..5 Lazy Execution
-    for kind, move, v_val, is_quiet, see_val in self._staged_moves(ply, prev_move, tt_move, tried_tt_id, in_check):
+    for kind, move, v_val, is_quiet, aux in self._staged_moves(ply, prev_move, tt_move, tried_tt_id, in_check):
       if kind == 4:
-        if can_non_pv and depth <= 6 and moves_tried > 0 and best_score > -MATE_THRESHOLD and see_val < -90 * depth:
+        if can_non_pv and depth <= 6 and moves_tried > 0 and best_score > -MATE_THRESHOLD and aux < -90 * depth:
           continue
       elif kind == 3:
         if moves_tried > 0 and best_score > -MATE_THRESHOLD:
-          if (can_lmp and len(quiet_searched) >= lmp_limit) or (can_futility and static_eval + 105 * depth <= alpha):
+          if (can_lmp and (len(quiet_searched) >= lmp_limit or aux < hist_prune_lim)) or (can_futility and static_eval + 95 * depth <= alpha):
             if not _may_chk(move) or not b.is_legal(move) or not b.gives_check(move):
               continue
           else:
