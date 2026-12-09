@@ -26,10 +26,12 @@ Architecture overview:
      incremental ply updates, endgame mop-up, and `_evaluate_variant` fallback.
 """
 
+import gc
 import math
 import time
 
 _IMPORT_T0 = time.perf_counter()
+gc.set_threshold(50000, 10, 10)
 
 import chess
 import numpy as np
@@ -1252,12 +1254,12 @@ def get_move(board: chess.Board, time_limit: float) -> chess.Move:
   is_standard = type(board) is chess.Board
 
   last_to = board.move_stack[-1].to_square if board.move_stack else -1
-  replay_overhead = min(0.020, 0.00010 * len(board.move_stack))
-  usable = max(0.015, time_limit * 0.84 - 0.004 - replay_overhead)
+  replay_overhead = min(0.030, 0.00015 * len(board.move_stack))
+  usable = max(0.015, time_limit * 0.78 - 0.010 - replay_overhead)
   hard_deadline = start_t + usable
-  base_soft = start_t + usable * 0.80
-  ext_soft = start_t + usable * 0.92
-  obvious_soft = start_t + usable * 0.65
+  base_soft = start_t + usable * 0.75
+  ext_soft = start_t + usable * 0.88
+  obvious_soft = start_t + usable * 0.62
 
   searcher = _Searcher(board, hard_deadline, is_standard)
   best_move = legal_moves[0]
@@ -1307,6 +1309,8 @@ def get_move(board: chess.Board, time_limit: float) -> chess.Move:
         cur_best_score = -INF
 
         for idx, (_, move) in enumerate(ordered_root):
+          if (depth > 1 or idx > 0) and time.perf_counter() >= hard_deadline:
+            raise _SearchTimeout
           if is_standard:
             searcher._nnue_push_move(move, 0)
           board.push(move)
@@ -1331,18 +1335,20 @@ def get_move(board: chess.Board, time_limit: float) -> chess.Move:
               cur_alpha = score
 
         if cur_best_score <= alpha and alpha > -INF:
+          if time.perf_counter() >= ext_soft:
+            break
           had_fail_low = True
           delta *= 3
           beta = (alpha + beta) // 2
           alpha = -INF if delta > 800 else max(-INF, prev_score - delta)
-          if time.perf_counter() >= hard_deadline:
-            break
           continue
 
         best_move = cur_best_move
         prev_score = cur_best_score
 
         if cur_best_score >= beta and beta < INF:
+          if time.perf_counter() >= ext_soft:
+            break
           delta *= 3
           beta = INF if delta > 800 else min(INF, prev_score + delta)
           if cur_best_move != ordered_root[0][1]:
@@ -1350,8 +1356,6 @@ def get_move(board: chess.Board, time_limit: float) -> chess.Move:
               if ordered_root[ri][1] == cur_best_move:
                 ordered_root.insert(0, ordered_root.pop(ri))
                 break
-          if time.perf_counter() >= hard_deadline:
-            break
           continue
         break
 
