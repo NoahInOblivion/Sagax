@@ -831,14 +831,14 @@ class _Searcher:
       if len(scored) > 1:
         scored.sort(reverse=True)
       for _, _, m, v_val, is_q in scored:
-        yield (2 if is_q else 1), m, v_val, is_q
+        yield (2 if is_q else 1), m, v_val, is_q, 0
       return
 
     if not self.is_standard:
       moves = [m for m in b.legal_moves if _move_id(m) != tt_id] if tt_id != -1 else list(b.legal_moves)
       for _, m in self._order_moves(moves, None if tt_id != -1 else tt_move, ply, prev_move):
         is_q = m.drop is None and not b.is_capture(m) and m.promotion is None
-        yield (2 if is_q else 1), m, 0, is_q
+        yield (2 if is_q else 1), m, 0, is_q, 0
       return
 
     opp_occ = b.occupied_co[not b.turn]
@@ -870,16 +870,18 @@ class _Searcher:
           caps.append((1_500_000 + pv, -idx, m, pv - 100, 100))
           idx += 1
 
-    losing_caps: list[tuple[chess.Move, int]] = []
+    losing_caps: list[tuple[chess.Move, int, int]] = []
     if caps:
       if len(caps) > 1:
         caps.sort(reverse=True)
       for _, _, m, v_val, a_val in caps:
-        if a_val > v_val and _see(b, m) < 0:
-          losing_caps.append((m, v_val))
-          continue
+        if a_val > v_val:
+          see_val = _see(b, m)
+          if see_val < 0:
+            losing_caps.append((m, v_val, see_val))
+            continue
         if b.is_legal(m):
-          yield 1, m, v_val, False
+          yield 1, m, v_val, False, 0
 
     k0, k1 = self.killers[ply] if ply < MAX_PLY else (None, None)
     cm = self.countermoves[prev_move.from_square][prev_move.to_square] if prev_move is not None else None
@@ -901,7 +903,7 @@ class _Searcher:
         else:
           seen_cm = mid
         if b.is_legal(km):
-          yield 2, km, 0, True
+          yield 2, km, 0, True, 0
 
     hist_side = self.history[int(b.turn)]
     quiet_scored: list[tuple[int, int, chess.Move]] = []
@@ -921,11 +923,11 @@ class _Searcher:
       if len(quiet_scored) > 1:
         quiet_scored.sort(reverse=True)
       for _, _, m in quiet_scored:
-        yield 3, m, 0, True
+        yield 3, m, 0, True, 0
 
-    for m, v_val in losing_caps:
+    for m, v_val, see_val in losing_caps:
       if b.is_legal(m):
-        yield 4, m, v_val, False
+        yield 4, m, v_val, False, see_val
 
   def negamax(
     self,
@@ -1099,35 +1101,51 @@ class _Searcher:
         quiet_searched.append(tt_move)
 
     # Stage 4 Lazy Quiet Filtering Flags (masks built lazily on first prune hit)
-    can_futility = self.is_standard and not is_pv and not in_check and depth <= 3 and alpha < MATE_THRESHOLD
+    can_non_pv = self.is_standard and not is_pv and not in_check
+    can_futility = can_non_pv and depth <= 3 and alpha < MATE_THRESHOLD
     lmp_limit = (3 + depth * depth) if improving else (2 + depth + (depth * depth) // 2)
-    can_lmp = self.is_standard and not is_pv and not in_check and depth <= 3
+    can_lmp = can_non_pv and depth <= 3
+    can_q_see = can_non_pv and depth <= 4
+    q_see_lim = -35 * depth * depth
     chk_to_mask = -1
     chk_ray_mask = 0
 
+    def _may_chk(mv: chess.Move) -> bool:
+      nonlocal chk_to_mask, chk_ray_mask
+      if chk_to_mask < 0:
+        ek_bb = b.kings & opp_occ
+        if ek_bb:
+          ek_sq = (ek_bb & -ek_bb).bit_length() - 1
+          occ_now = b.occupied
+          chk_to_mask = (
+            chess.BB_KNIGHT_ATTACKS[ek_sq]
+            | chess.BB_DIAG_ATTACKS[ek_sq][occ_now & chess.BB_DIAG_MASKS[ek_sq]]
+            | chess.BB_FILE_ATTACKS[ek_sq][occ_now & chess.BB_FILE_MASKS[ek_sq]]
+            | chess.BB_RANK_ATTACKS[ek_sq][occ_now & chess.BB_RANK_MASKS[ek_sq]]
+            | chess.BB_PAWN_ATTACKS[not b.turn][ek_sq]
+          )
+          chk_ray_mask = chess.BB_DIAG_MASKS[ek_sq] | chess.BB_FILE_MASKS[ek_sq] | chess.BB_RANK_MASKS[ek_sq]
+        else:
+          chk_to_mask = 0
+      return bool(((1 << mv.to_square) & chk_to_mask) or ((1 << mv.from_square) & chk_ray_mask))
+
     # Stages 2..5 Lazy Execution
-    for kind, move, v_val, is_quiet in self._staged_moves(ply, prev_move, tt_move, tried_tt_id, in_check):
-      if kind == 3:
-        if moves_tried > 0 and best_score > -MATE_THRESHOLD and (
-          (can_lmp and len(quiet_searched) >= lmp_limit) or (can_futility and static_eval + 105 * depth <= alpha)
-        ):
-          if chk_to_mask < 0:
-            ek_bb = b.kings & opp_occ
-            if ek_bb:
-              ek_sq = (ek_bb & -ek_bb).bit_length() - 1
-              occ_now = b.occupied
-              chk_to_mask = (
-                chess.BB_KNIGHT_ATTACKS[ek_sq]
-                | chess.BB_DIAG_ATTACKS[ek_sq][occ_now & chess.BB_DIAG_MASKS[ek_sq]]
-                | chess.BB_FILE_ATTACKS[ek_sq][occ_now & chess.BB_FILE_MASKS[ek_sq]]
-                | chess.BB_RANK_ATTACKS[ek_sq][occ_now & chess.BB_RANK_MASKS[ek_sq]]
-                | chess.BB_PAWN_ATTACKS[not b.turn][ek_sq]
-              )
-              chk_ray_mask = chess.BB_DIAG_MASKS[ek_sq] | chess.BB_FILE_MASKS[ek_sq] | chess.BB_RANK_MASKS[ek_sq]
-            else:
-              chk_to_mask = 0
-          if not (((1 << move.to_square) & chk_to_mask) or ((1 << move.from_square) & chk_ray_mask)) or not b.is_legal(move) or not b.gives_check(move):
-            continue
+    for kind, move, v_val, is_quiet, see_val in self._staged_moves(ply, prev_move, tt_move, tried_tt_id, in_check):
+      if kind == 4:
+        if can_non_pv and depth <= 6 and moves_tried > 0 and best_score > -MATE_THRESHOLD and see_val < -90 * depth:
+          continue
+      elif kind == 3:
+        if moves_tried > 0 and best_score > -MATE_THRESHOLD:
+          if (can_lmp and len(quiet_searched) >= lmp_limit) or (can_futility and static_eval + 105 * depth <= alpha):
+            if not _may_chk(move) or not b.is_legal(move) or not b.gives_check(move):
+              continue
+          else:
+            if not b.is_legal(move):
+              continue
+            if can_q_see:
+              att_t = b.piece_type_at(move.from_square)
+              if att_t != chess.KING and -SEE_VALUES[att_t] < q_see_lim and not (_may_chk(move) and b.gives_check(move)) and _see(b, move) < q_see_lim:
+                continue
         elif not b.is_legal(move):
           continue
 
