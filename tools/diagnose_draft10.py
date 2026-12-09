@@ -62,7 +62,7 @@ def load_draft95_and_draft10(tmp_dir: Path):
 
 
 def nnue_eval_fresh(mod10, board: chess.Board) -> int:
-    acc = np.empty(96, dtype=np.int32)
+    acc = np.empty(int(mod10.FT_B_BOTH.shape[0]), dtype=np.int32)
     mod10._Searcher._nnue_write_board(board, acc)
     return mod10._Searcher._nnue_head(board, acc)
 
@@ -109,12 +109,12 @@ def run_section_1(mod95, mod10, boards: list[chess.Board]) -> None:
 
     print(
         f"Mirror symmetry |eval(b) - eval(b.mirror())| over 500 Chess960 positions:\n"
-        f"  Draft 10 NNUE : mean={np.mean(diffs_10):.3f} cp | max={max(diffs_10)} cp\n"
+        f"  Draft 11 NNUE : mean={np.mean(diffs_10):.3f} cp | max={max(diffs_10)} cp\n"
         f"  Draft 9.5 HCE : mean={np.mean(diffs_95):.3f} cp | max={max(diffs_95)} cp"
     )
 
     print("\nStartpos & single-piece removal sanity (STM centipawns):")
-    print(f"  {'Position':<22} | {'D10 (WTM)':>9} | {'D10 (BTM)':>9} | {'D9.5 (WTM)':>10} | {'D9.5 (BTM)':>10}")
+    print(f"  {'Position':<22} | {'D11 (WTM)':>9} | {'D11 (BTM)':>9} | {'D9.5 (WTM)':>10} | {'D9.5 (BTM)':>10}")
     print("  " + "-" * 70)
 
     cases = [
@@ -152,9 +152,10 @@ def run_section_2(mod10, boards: list[chess.Board]) -> None:
     print("=" * 76)
 
     sys.path.insert(0, str(ROOT / "artifacts"))
-    import nnue_weights as nw  # noqa: E402
+    weights_name = "nnue_weights_v2" if (ROOT / "artifacts" / "nnue_weights_v2.py").is_file() and getattr(mod10, "PSQT_BUCKETS", 0) > 0 else "nnue_weights"
+    nw = importlib.import_module(weights_name)
 
-    ft_w, ft_b, out_w, out_b, _ = nw.decode_weights()
+    ft_w, ft_b, out_w, out_b, psqt = nw.decode_weights()
     ft_flat = ft_w.reshape(-1)
     ow_flat = out_w.reshape(-1)
 
@@ -182,11 +183,20 @@ def run_section_2(mod10, boards: list[chess.Board]) -> None:
         bkt_strs.append(f"B{bkt}:max|w|={np.abs(bw).max()},sat={(np.abs(bw)==127).sum()}")
     print("OUT_W per bucket: " + " | ".join(bkt_strs))
 
+    if psqt is not None:
+        ps_flat = psqt.reshape(-1)
+        print(
+            f"PSQT ({psqt.shape[0]}x{psqt.shape[1]} = {ps_flat.size:,}): min={ps_flat.min()} max={ps_flat.max()} "
+            f"mean={ps_flat.mean():.2f} std={ps_flat.std():.2f}"
+        )
+
     # Measure SCReLU accumulator activations across 2,000 Chess960 boards (4,000 perspectives)
-    accs = np.empty((len(boards), 96), dtype=np.int32)
+    acc_dim = int(mod10.FT_B_BOTH.shape[0])
+    h_dim = int(mod10.NNUE_H)
+    accs = np.empty((len(boards), acc_dim), dtype=np.int32)
     for i, b in enumerate(boards):
         mod10._Searcher._nnue_write_board(b, accs[i])
-    persp = accs.reshape(-1, 48)  # (2*N, 48)
+    persp = accs[:, : 2 * h_dim].reshape(-1, h_dim)  # (2*N, H)
 
     dead_rates = (persp <= 0).mean(axis=0)          # fraction <= 0 per neuron
     sat_rates = (persp >= mod10.QA).mean(axis=0)    # fraction >= QA per neuron
@@ -226,12 +236,12 @@ def run_section_3(mod95, mod10, boards: list[chess.Board]) -> None:
             f"P99={np.percentile(aa, 99):6.1f} max={aa.max():6.1f}"
         )
 
-    print(stats_line("Draft 10 NNUE", e10))
+    print(stats_line("Draft 11 NNUE", e10))
     print(stats_line("Draft 9.5 HCE", e95))
     corr = float(np.corrcoef(e10, e95)[0, 1])
     mae = float(np.mean(np.abs(e10 - e95)))
     std_ratio = float(e10.std() / max(1e-6, e95.std()))
-    print(f"  D10 vs D9.5 (N={len(boards)}): corr={corr:.4f} | MAE={mae:.1f} cp | std_ratio(D10/D9.5)={std_ratio:.3f}")
+    print(f"  D11 vs D9.5 (N={len(boards)}): corr={corr:.4f} | MAE={mae:.1f} cp | std_ratio(D11/D9.5)={std_ratio:.3f}")
 
     # Phase breakdown (endgame <= 10 pieces, middlegame 11..22, opening >= 23)
     pcs = np.array([b.occupied.bit_count() for b in boards])
@@ -261,14 +271,19 @@ def run_section_3(mod95, mod10, boards: list[chess.Board]) -> None:
         d10_wp = 1.0 / (1.0 + np.exp(-e10[:n_sf] * scale))
         d95_wp = 1.0 / (1.0 + np.exp(-e95[:n_sf] * scale))
         print(f"\n  Ground-truth Stockfish (nodes=5000, N={n_sf} quiet/varied Chess960):")
-        print(f"    SF std={sf_cp.std():.1f} cp | D10 std={e10[:n_sf].std():.1f} cp | D9.5 std={e95[:n_sf].std():.1f} cp")
+        print(f"    SF std={sf_cp.std():.1f} cp | D11 std={e10[:n_sf].std():.1f} cp | D9.5 std={e95[:n_sf].std():.1f} cp")
+        eg_mask = pcs[:n_sf] <= 10
+        eg_c11 = float(np.corrcoef(e10[:n_sf][eg_mask], sf_cp[eg_mask])[0, 1]) if eg_mask.sum() > 2 else float("nan")
+        eg_c95 = float(np.corrcoef(e95[:n_sf][eg_mask], sf_cp[eg_mask])[0, 1]) if eg_mask.sum() > 2 else float("nan")
         print(
-            f"    Draft 10 NNUE vs SF: wp_MSE={np.mean((d10_wp - sf_wp)**2):.5f} | "
-            f"cp_MAE={np.mean(np.abs(e10[:n_sf] - sf_cp)):.1f} | corr={np.corrcoef(e10[:n_sf], sf_cp)[0,1]:.4f}"
+            f"    Draft 11 NNUE vs SF: wp_MSE={np.mean((d10_wp - sf_wp)**2):.5f} | "
+            f"cp_MAE={np.mean(np.abs(e10[:n_sf] - sf_cp)):.1f} | corr={np.corrcoef(e10[:n_sf], sf_cp)[0,1]:.4f} | "
+            f"endgame_corr={eg_c11:.4f} (n={int(eg_mask.sum())})"
         )
         print(
             f"    Draft 9.5 HCE vs SF: wp_MSE={np.mean((d95_wp - sf_wp)**2):.5f} | "
-            f"cp_MAE={np.mean(np.abs(e95[:n_sf] - sf_cp)):.1f} | corr={np.corrcoef(e95[:n_sf], sf_cp)[0,1]:.4f}"
+            f"cp_MAE={np.mean(np.abs(e95[:n_sf] - sf_cp)):.1f} | corr={np.corrcoef(e95[:n_sf], sf_cp)[0,1]:.4f} | "
+            f"endgame_corr={eg_c95:.4f} (n={int(eg_mask.sum())})"
         )
 
 
@@ -453,7 +468,7 @@ def run_section_4(mod95, mod10) -> None:
         ("LMR re-searches", "lmr_researches"),
     ]
 
-    print(f"  {'Metric':<22} | {'D9.5 HCE':>10} | {'D10 NNUE':>10} | {'D10 (no corr)':>13} | {'D10/D9.5':>8}")
+    print(f"  {'Metric':<22} | {'D9.5 HCE':>10} | {'D11 NNUE':>10} | {'D11 (no corr)':>13} | {'D11/D9.5':>8}")
     print("  " + "-" * 74)
     for label, key in rows:
         if label == "Interior nodes":
@@ -585,6 +600,7 @@ def run_section_5(d95_path: Path) -> None:
 
 
 def main() -> None:
+    with_games = "--with-games" in sys.argv[1:]
     boards = build_positions(2000, seed=2026)
     with tempfile.TemporaryDirectory() as tmp:
         mod95, mod10, d95_path = load_draft95_and_draft10(Path(tmp))
@@ -592,7 +608,8 @@ def main() -> None:
         run_section_2(mod10, boards)
         run_section_3(mod95, mod10, boards)
         run_section_4(mod95, mod10)
-        run_section_5(d95_path)
+        if with_games:
+            run_section_5(d95_path)
 
 
 if __name__ == "__main__":

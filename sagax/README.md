@@ -2,7 +2,7 @@
 
 ## Approach Overview (`bot.py`)
 
-`Sagax` (Draft 10.1) is an original pure-Python Chess960 engine built strictly on `python-chess` move generation and game-rule APIs (`legal_moves`, `push`, `pop`, `outcome`, `is_repetition`, `is_fifty_moves`), with zero hard-coded chess rules.
+`Sagax` (Draft 11) is an original pure-Python Chess960 engine built strictly on `python-chess` move generation and game-rule APIs (`legal_moves`, `push`, `pop`, `outcome`, `is_repetition`, `is_fifty_moves`), with zero hard-coded chess rules.
 
 ### 1. Search Architecture
 - **Iterative Deepening & Time Management**: Uses `time.perf_counter()` with calibrated fixed-clock budgets (`usable = time_limit * 0.84 - 0.004 - replay_overhead`), `0.80` base soft / `0.92` unstable-PV soft / `0.65` locked-recapture early-stop thresholds, mate-score early exit, and 32-node clock polling (`(self.nodes & 31) == 0`) for zero timeouts across 0.25s, 0.50s, and 1.00s limits.
@@ -15,13 +15,13 @@
   - Capped check, pawn-to-7th-rank, and `SEE >= 0` same-square recapture extensions (`exts < 6`), Internal Iterative Reductions (IIR), TT-bound-refined static evaluation for `improving`-aware Reverse Futility Pruning (RFP up to depth 5), Razoring, Null Move Pruning (guarded against zugzwang via non-pawn material checks), Late Move Pruning (LMP), Futility Pruning (up to depth 3), and butterfly + continuation-history-adjusted LMR.
 - **200-Ply & Draw Contempt**: Adjusts draw scores based on root static balance to avoid repetitions when ahead and seek draws when behind.
 
-### 2. Self-Trained Chess960 SCReLU NNUE Evaluation (Draft 10.1)
-- **Dataset & Anchored Loss**: Trained on Kaggle T4 GPU (`tools/train_eval_kaggle.py`) across **8,000,000 quiet DFRC Chess960 positions** (`7,600,000` train / `400,000` validation, deterministic seed `2026`) using an anchored chess logistic MSE objective (`SCALE = ln(10) / 400`, `target = 0.75 * sigmoid(white_cp * SCALE) + 0.25 * white_wdl`) and `AdamW(weight_decay=0.0)` (`best_epoch=27`, `val_MSE=0.036479`, quantized `val_MSE=0.036478`, `quant_vs_float_MAE=0.50 cp`), calibrated at `EVAL_SCALE = 270` (~890 cp std) to align cleanly with Sagax's `SEE_VALUES` and pruning margins, plus a lightweight color-symmetric endgame mop-up (`phase <= 6`, `|score| >= 300`).
-- **Compact `(704 -> 48)x2 -> 1` Dual-Perspective Architecture**:
+### 2. Self-Trained Chess960 SCReLU + PSQT NNUE Evaluation (Draft 11)
+- **Dataset & Anchored Loss**: Trained on Kaggle T4 GPU (`tools/train_eval_kaggle.py`) across **8,000,000 globally shuffled quiet DFRC Chess960 positions** (`7,600,000` train / `400,000` validation, deterministic seed `2026`) for 75 epochs at batch size `4096` (`cp_clamp=1500.0`, `cp_scale=0.72`, `wdl_weight=0.10`, `AdamW(weight_decay=0.0)` with 2-epoch warmup + cosine LR decay). Achieved `best_epoch=72` with `val_MSE=0.029056`, Format-B quantized `q_val_MSE=0.029055`, `q_MAE=0.50 cp` (vs `0.036478` in v1), calibrated natively at `EVAL_SCALE = 400` (`~907 cp` std across 2,000 Chess960 positions) to align cleanly with Sagax's `SEE_VALUES` and pruning margins, plus a lightweight color-symmetric endgame mop-up (`phase <= 6`, `|score| >= 300`).
+- **Compact `(704 -> 48)x2 -> 1` Dual-Perspective Architecture + PSQT Skip**:
   - **704 Canonical Features per Perspective**: Mirrors squares horizontally (`sq ^ 7`) whenever that side's king sits on files E–H (`(king_sq & 7) >= 4`), dropping 32 impossible rank-1/8 pawn features and 32 mirrored own-king E–H features.
-  - **Clamped SCReLU & Piece-Count Buckets**: `clamp(acc, 0, QA)^2` activations (`QA = 64`, `QB = 64`, `EVAL_SCALE = 400`) feeding 8 piece-count output buckets (`min(7, max(0, (piece_count - 2) // 4))`).
+  - **Clamped SCReLU & Piece-Count Buckets**: `clamp(acc, 0, QA)^2` activations (`QA = 64`, `QB = 64`, `EVAL_SCALE = 400`) feeding **8 piece-count output buckets** (`min(7, max(0, (piece_count - 2) >> 2))`), paired with a **4-bucket mirrored `int16` PSQT skip** (`bkt >> 1`).
 - **Zero-Module Format-B Packing & Lazy `FT_BOTH` Runtime**:
-  - `FT_W` (`704 x 48` `int8 [-127, 127]`) and `OUT_W` (`8 x 96` `int8 [-127, 127]`) are serialized in printable base-91 ASCII (4 bytes → 5 chars, decoded via plain `numpy.frombuffer` with zero compression/encoder imports), paired with exact plain integer bias tuples (`FT_B`, `OUT_B`).
-  - At import time (`~0.13s`), weights expand into `FT_BOTH[4][768, 96]` (`np.int32`) for all four `(w_flip, b_flip)` king-side mirroring states.
-  - During search, `_Searcher` maintains a preallocated `(MAX_PLY, 96)` `np.int32` accumulator stack updated lazily only on `_eval_cached` misses, handling null moves with zero-delta reuse and triggering full board refresh on Chess960 castling, en passant, promotions, and king file-D/E mirror boundary crossings (~35.6k depth-5 NPS).
+  - `FT_W` (`704 x 48` `int8 [-127, 127]`), `OUT_W` (`8 x 96` `int8 [-127, 127]`), and `PSQT` (`336 x 4` `<i2`) are serialized in printable base-91 ASCII (4 bytes → 5 chars, decoded via plain `numpy.frombuffer` with zero compression/encoder imports), paired with exact plain integer bias tuples (`FT_B`, `OUT_B`). Total `sagax/bot.py` size is `96,780` bytes (under the `102,400` B limit).
+  - At import time (`~0.12s–0.13s`), weights expand into `FT_BOTH[4][768, 100]` (`np.int32`: 96 SCReLU + 4 PSQT columns) for all four `(w_flip, b_flip)` king-side mirroring states.
+  - During search, `_Searcher` maintains a preallocated `(MAX_PLY, 100)` `np.int32` accumulator stack updated lazily only on `_eval_cached` misses, handling null moves with zero-delta reuse and triggering full board refresh on Chess960 castling, en passant, promotions, and king file-D/E mirror boundary crossings (`~33.9k` depth-5 NPS).
 - **Variant-Safe Fallback**: Non-standard `chess.Board` subclasses automatically switch to `_evaluate_variant(board)` (`outcome()` + piece-value evaluation) and disable standard-chess pruning assumptions.
