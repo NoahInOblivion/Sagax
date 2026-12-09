@@ -1,15 +1,15 @@
 #!/usr/bin/env python3
 """
-Kaggle T4 GPU Training Harness v2 for Sagax `CompactNNUE` (H=48 + PSQT, Format B).
+Kaggle T4 GPU Training Harness v3 for Sagax `CompactNNUE` (H=48 + PSQT, Format B).
 
-Improvements over v1:
-  - Mirrored PSQT skip enabled by default (`336 -> 4` phase buckets in `int16`,
-    exact 1 cp resolution, `+3,360` B in Format B -> projected `bot.py` ~96.6 KB).
-  - 75 epochs @ batch size 4096 (~140k optimizer steps on 7.6M train rows),
-    2-epoch linear warmup -> cosine decay (`3e-3 -> 2e-5`), `AdamW(weight_decay=0.0)`.
-  - Cleaner target calibration: `white_cp` clamped to `[-1500, 1500]` and scaled
-    by `TARGET_CP_SCALE = 0.72` with `0.90 * cp_prob + 0.10 * wdl` so the trained
-    net natively matches Sagax's ~100-cp Pawn / ~900-cp Queen scale at `EVAL_SCALE=400`.
+Improvements over v2 (same 0-extra-byte `704 -> 48x2 -> 1` + `PSQT[336, 4]` runtime topology):
+  - Scaled for 16M quiet DFRC Chess960 positions (`/kaggle/working/dfrc_16m.tsv`,
+    streaming cache in `/tmp/dfrc_16m_cache`, ~1.22 GB disk / GPU VRAM, < 3 GB CPU RAM peak).
+  - Weighted endgame MSE (`--endgame-weight 1.5` for `piece_count <= 10`, normalized by batch mean weight).
+  - Label calibration defaults (`--wdl-weight 0.05`, `--target-cp-scale 0.62`, `--cp-clamp 1500.0`).
+  - Late-stage STE Quantization-Aware Fine-Tuning (`--qat-epochs 10`, rounding & clamping to `[-127, 127]`).
+  - Stochastic Weight Averaging (`--swa-last 8`), automatically exporting whichever of SWA vs best
+    single epoch achieves lower quantized validation MSE.
 """
 
 from __future__ import annotations
@@ -57,10 +57,14 @@ PAD_RAW_IDX = 768
 MAX_PIECES = 32
 DEFAULT_SEED = 2026
 DEFAULT_VAL_FRAC = 0.05
-DEFAULT_TSV = "/kaggle/working/chess960_40k.tsv"
-DEFAULT_CACHE_DIR = "/kaggle/working/chess960_40k_cache"
+DEFAULT_TSV = "/kaggle/working/dfrc_16m.tsv"
+DEFAULT_CACHE_DIR = "/tmp/dfrc_16m_cache"
 DEFAULT_CP_CLAMP = 1500.0
-DEFAULT_TARGET_CP_SCALE = 0.72
+DEFAULT_TARGET_CP_SCALE = 0.62
+DEFAULT_WDL_WEIGHT = 0.05
+DEFAULT_ENDGAME_WEIGHT = 1.5
+DEFAULT_QAT_EPOCHS = 10
+DEFAULT_SWA_LAST = 8
 
 PIECE_CHAR_TO_IDX: dict[str, int] = {
     "P": 0,
@@ -83,9 +87,10 @@ PIECE_CHAR_TO_IDX: dict[str, int] = {
 # ---------------------------------------------------------------------------
 def _parse_tsv_chunk(
     lines: list[str],
+    store_bitboards: bool = False,
 ) -> tuple[
     np.ndarray,
-    np.ndarray,
+    np.ndarray | None,
     np.ndarray,
     np.ndarray,
     np.ndarray,
@@ -96,7 +101,7 @@ def _parse_tsv_chunk(
     """Parse a chunk of `fen \\t white_cp \\t white_wdl` lines without chess.Board."""
     n = len(lines)
     tokens = np.full((n, MAX_PIECES), PAD_RAW_IDX, dtype=np.int16)
-    piece_bb = np.zeros((n, 12), dtype=np.uint64)
+    piece_bb = np.zeros((n, 12), dtype=np.uint64) if store_bitboards else None
     stm_arr = np.zeros(n, dtype=np.uint8)
     wk_arr = np.zeros(n, dtype=np.uint8)
     bk_arr = np.zeros(n, dtype=np.uint8)
@@ -137,7 +142,7 @@ def _parse_tsv_chunk(
         if len(ranks) != 8:
             continue
 
-        bbs = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+        bbs = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0] if store_bitboards else None
         row_tok = tokens[valid]
         pos = 0
         wk_sq = -1
@@ -157,7 +162,8 @@ def _parse_tsv_chunk(
                         ok = False
                         break
                     sq = (r << 3) | f
-                    bbs[pt12] |= 1 << sq
+                    if bbs is not None:
+                        bbs[pt12] |= 1 << sq
                     row_tok[pos] = pt12 * 64 + sq
                     pos += 1
                     if pt12 == 5:
@@ -174,7 +180,8 @@ def _parse_tsv_chunk(
 
         if pos < MAX_PIECES:
             row_tok[pos:] = PAD_RAW_IDX
-        piece_bb[valid] = bbs
+        if piece_bb is not None and bbs is not None:
+            piece_bb[valid] = bbs
         stm_arr[valid] = stm
         wk_arr[valid] = wk_sq
         bk_arr[valid] = bk_sq
@@ -185,7 +192,7 @@ def _parse_tsv_chunk(
 
     return (
         tokens[:valid],
-        piece_bb[:valid],
+        piece_bb[:valid] if piece_bb is not None else None,
         stm_arr[:valid],
         wk_arr[:valid],
         bk_arr[:valid],
@@ -193,6 +200,10 @@ def _parse_tsv_chunk(
         cp_arr[:valid],
         wdl_arr[:valid],
     )
+
+
+def _parse_tsv_chunk_bb(lines: list[str]):
+    return _parse_tsv_chunk(lines, store_bitboards=True)
 
 
 def _iter_line_chunks(tsv_path: Path, chunk_lines: int = 200_000) -> Iterator[list[str]]:
@@ -214,43 +225,52 @@ def preprocess_tsv(
     val_frac: float = DEFAULT_VAL_FRAC,
     workers: int = 4,
     cache_format: str = "mmap",
-    store_bitboards: bool = True,
+    store_bitboards: bool = False,
 ) -> Path:
-    """Parse TSV once and save a globally shuffled 95/5 binary dataset."""
+    """Parse TSV once (streaming chunks to bound RAM) and save globally shuffled 95/5 binary dataset."""
     if not tsv_path.is_file():
         raise FileNotFoundError(f"Source TSV not found: {tsv_path}")
 
     t0 = time.perf_counter()
-    print(f"[preprocess] Parsing {tsv_path} (workers={workers}, seed={seed})...")
+    print(f"[preprocess] Streaming {tsv_path} (workers={workers}, seed={seed}, bitboards={store_bitboards})...")
 
-    chunks = list(_iter_line_chunks(tsv_path, chunk_lines=200_000))
-    if workers > 1 and len(chunks) > 1:
+    worker_fn = _parse_tsv_chunk_bb if store_bitboards else _parse_tsv_chunk
+    parts = []
+    chunk_iter = _iter_line_chunks(tsv_path, chunk_lines=200_000)
+    if workers > 1:
         try:
             ctx = mp.get_context("fork")
         except ValueError:
             ctx = mp.get_context()
         with ctx.Pool(workers) as pool:
-            parts = pool.map(_parse_tsv_chunk, chunks)
+            for p in pool.imap(worker_fn, chunk_iter, chunksize=1):
+                if len(p[0]) > 0:
+                    parts.append(p)
     else:
-        parts = [_parse_tsv_chunk(c) for c in chunks]
-    del chunks
+        for chunk in chunk_iter:
+            p = worker_fn(chunk)
+            if len(p[0]) > 0:
+                parts.append(p)
 
-    non_empty = [p for p in parts if len(p[0]) > 0]
-    if not non_empty:
+    if not parts:
         raise RuntimeError(f"No valid Chess960 positions parsed from {tsv_path}")
 
-    arrays = {
-        "piece_tokens": np.concatenate([p[0] for p in non_empty], axis=0),
-        "stm": np.concatenate([p[2] for p in non_empty], axis=0),
-        "wk_sq": np.concatenate([p[3] for p in non_empty], axis=0),
-        "bk_sq": np.concatenate([p[4] for p in non_empty], axis=0),
-        "piece_count": np.concatenate([p[5] for p in non_empty], axis=0),
-        "white_cp": np.concatenate([p[6] for p in non_empty], axis=0),
-        "white_wdl": np.concatenate([p[7] for p in non_empty], axis=0),
-    }
+    field_indices = [
+        ("piece_tokens", 0),
+        ("stm", 2),
+        ("wk_sq", 3),
+        ("bk_sq", 4),
+        ("piece_count", 5),
+        ("white_cp", 6),
+        ("white_wdl", 7),
+    ]
     if store_bitboards:
-        arrays["piece_bb"] = np.concatenate([p[1] for p in non_empty], axis=0)
-    del parts, non_empty
+        field_indices.append(("piece_bb", 1))
+
+    arrays: dict[str, np.ndarray] = {}
+    for name, idx in field_indices:
+        arrays[name] = np.concatenate([p[idx] for p in parts], axis=0)
+    del parts
 
     # Global permutation across all games before 95/5 split.
     n = len(arrays["white_cp"])
@@ -452,23 +472,32 @@ def anchored_chess_logistic_loss(
     model_cp: torch.Tensor,
     white_cp: torch.Tensor,
     white_wdl: torch.Tensor,
-    wdl_weight: float = 0.10,
+    piece_count: torch.Tensor | None = None,
+    wdl_weight: float = DEFAULT_WDL_WEIGHT,
     cp_clamp: float = DEFAULT_CP_CLAMP,
     target_cp_scale: float = DEFAULT_TARGET_CP_SCALE,
+    endgame_weight: float = DEFAULT_ENDGAME_WEIGHT,
 ) -> torch.Tensor:
-    """Anchored MSE loss in win-probability space (`SCALE = ln(10)/400`)."""
+    """Anchored MSE loss in win-probability space (`SCALE = ln(10)/400`), with optional endgame upweighting."""
     cp_scaled = compute_target_cp(white_cp, cp_clamp=cp_clamp, target_cp_scale=target_cp_scale)
     target = (1.0 - wdl_weight) * torch.sigmoid(cp_scaled * SCALE) + wdl_weight * white_wdl.float()
     pred = torch.sigmoid(model_cp.float() * SCALE)
-    return F.mse_loss(pred, target)
+    sq_err = (pred - target) ** 2
+    if piece_count is not None and endgame_weight != 1.0:
+        w = torch.where(piece_count <= 10, float(endgame_weight), 1.0)
+        return (sq_err * w).sum() / w.sum().clamp_min(1e-6)
+    return sq_err.mean()
 
 
 # ---------------------------------------------------------------------------
 # Production CompactNNUE (704 -> 48)x2 -> 1 + Mirrored PSQT (336 -> 4)
 # ---------------------------------------------------------------------------
-def _ste_quantize(x: torch.Tensor, step: float) -> torch.Tensor:
-    q = torch.round(x / step) * step
-    return x + (q - x).detach()
+def _ste_quantize(x: torch.Tensor, q: int, max_int: int | None = None) -> torch.Tensor:
+    scaled = x * float(q)
+    if max_int is not None:
+        scaled = torch.clamp(scaled, -float(max_int), float(max_int))
+    q_w = torch.round(scaled) / float(q)
+    return x + (q_w - x).detach()
 
 
 class CompactNNUE(nn.Module):
@@ -571,8 +600,8 @@ class CompactNNUE(nn.Module):
         buckets = self._piece_count_buckets(batch.piece_count)
 
         if self.quant_aware:
-            ft_w = _ste_quantize(self.ft.weight, 1.0 / self.qa)
-            ft_b = _ste_quantize(self.ft_bias, 1.0 / self.qa)
+            ft_w = _ste_quantize(self.ft.weight, self.qa, self.ft_max_int)
+            ft_b = _ste_quantize(self.ft_bias, self.qa, 32767)
             acc_s = F.embedding_bag(stm_idx, ft_w, mode="sum", padding_idx=PAD_704) + ft_b
             acc_n = F.embedding_bag(nstm_idx, ft_w, mode="sum", padding_idx=PAD_704) + ft_b
         else:
@@ -583,7 +612,7 @@ class CompactNNUE(nn.Module):
         cn = torch.clamp(acc_n, 0.0, 1.0)
         act = torch.cat([cs * cs, cn * cn], dim=1).float()
         if self.quant_aware:
-            w2_b = _ste_quantize(self.out_w.weight.float(), 1.0 / self.qb)[buckets]
+            w2_b = _ste_quantize(self.out_w.weight.float(), self.qb, self.out_max_int)[buckets]
             b2_b = self.out_b.float()[buckets]
         else:
             w2_b = self.out_w(buckets).float()
@@ -595,7 +624,7 @@ class CompactNNUE(nn.Module):
             own_s = torch.clamp(stm_idx, max=PAD_OWN_336)
             own_n = torch.clamp(nstm_idx, max=PAD_OWN_336)
             ps_w = (
-                _ste_quantize(self.psqt.weight.float(), 1.0)
+                _ste_quantize(self.psqt.weight.float(), 1, 32767)
                 if self.quant_aware
                 else self.psqt.weight.float()
             )
@@ -707,7 +736,7 @@ def build_model(args: argparse.Namespace) -> CompactNNUE:
         out_max_int=args.out_max_int,
         use_psqt=args.psqt,
         psqt_buckets=args.psqt_buckets,
-        quant_aware=not args.no_quant_aware,
+        quant_aware=(not args.no_quant_aware) and (args.qat_epochs >= args.epochs > 0),
     )
 
 
@@ -718,7 +747,7 @@ def build_model(args: argparse.Namespace) -> CompactNNUE:
 def evaluate_validation(
     model: CompactNNUE,
     store: BinarySplitStore,
-    wdl_weight: float = 0.10,
+    wdl_weight: float = DEFAULT_WDL_WEIGHT,
     cp_clamp: float = DEFAULT_CP_CLAMP,
     target_cp_scale: float = DEFAULT_TARGET_CP_SCALE,
     eval_format_a: bool = False,
@@ -726,6 +755,8 @@ def evaluate_validation(
     model.eval()
     mse_sum = 0.0
     q_mse_sum = 0.0
+    eg_q_mse_sum = 0.0
+    eg_total = 0
     qf_mae_sum = 0.0
     fa_mse_sum = 0.0
     fa_mae_sum = 0.0
@@ -745,8 +776,13 @@ def evaluate_validation(
         pred_wp = torch.sigmoid(pred_cp * SCALE)
         q_wp = torch.sigmoid(q_cp * SCALE)
 
+        q_sq = (q_wp - target_wp) ** 2
+        eg_mask = batch.piece_count <= 10
         mse_sum += float(((pred_wp - target_wp) ** 2).sum())
-        q_mse_sum += float(((q_wp - target_wp) ** 2).sum())
+        q_mse_sum += float(q_sq.sum())
+        if bool(eg_mask.any()):
+            eg_q_mse_sum += float(q_sq[eg_mask].sum())
+            eg_total += int(eg_mask.sum())
         qf_mae_sum += float((q_cp - pred_cp).abs().sum())
         cp_sq_sum += float(((pred_cp - cp_scaled) ** 2).sum())
         mod_sq_sum += float((pred_cp * pred_cp).sum())
@@ -774,6 +810,7 @@ def evaluate_validation(
     out = {
         "val_mse": mse_sum / max(1, total),
         "quant_val_mse": q_mse_sum / max(1, total),
+        "eg_quant_val_mse": eg_q_mse_sum / max(1, eg_total),
         "quant_float_mae_cp": qf_mae_sum / max(1, total),
         "val_cp_rmse": math.sqrt(cp_sq_sum / max(1, total)),
         "scale_ratio": rms_model / max(1e-6, rms_target),
@@ -782,6 +819,20 @@ def evaluate_validation(
         out["fmtA_val_mse"] = fa_mse_sum / max(1, total)
         out["fmtA_float_mae_cp"] = fa_mae_sum / max(1, total)
     return out
+
+
+def _average_state_dicts(states: list[dict[str, torch.Tensor]]) -> dict[str, torch.Tensor]:
+    avg: dict[str, torch.Tensor] = {}
+    n = float(len(states))
+    for k, v0 in states[0].items():
+        if v0.is_floating_point():
+            acc = v0.detach().float().clone()
+            for st in states[1:]:
+                acc.add_(st[k].detach().float())
+            avg[k] = (acc / n).to(dtype=v0.dtype)
+        else:
+            avg[k] = v0.detach().clone()
+    return avg
 
 
 def train_and_validate(args: argparse.Namespace) -> None:
@@ -804,7 +855,7 @@ def train_and_validate(args: argparse.Namespace) -> None:
             val_frac=args.val_frac,
             workers=args.workers,
             cache_format=args.cache_format,
-            store_bitboards=not args.no_bitboards,
+            store_bitboards=bool(args.store_bitboards and not args.no_bitboards),
         )
     if args.preprocess_only:
         return
@@ -812,10 +863,15 @@ def train_and_validate(args: argparse.Namespace) -> None:
     device = torch.device("cuda" if (torch.cuda.is_available() and not args.cpu) else "cpu")
     use_amp = bool(args.amp and device.type == "cuda")
     model = build_model(args).to(device)
+    qat_epochs = 0 if args.no_quant_aware else max(0, int(args.qat_epochs))
+    qat_start = (args.epochs - qat_epochs + 1) if qat_epochs > 0 else (args.epochs + 1)
+    swa_last = max(0, int(args.swa_last))
+    swa_start = (args.epochs - swa_last + 1) if swa_last > 0 else (args.epochs + 1)
     print(
         f"[train] Device={device} (AMP={use_amp}) | CompactNNUE(704 -> {model.hidden_size}x2 -> 1, "
         f"buckets={model.buckets}, psqt={model.use_psqt}[{model.psqt_buckets}], QA={model.qa}, QB={model.qb}, "
-        f"cp_clamp={args.cp_clamp}, cp_scale={args.target_cp_scale}, wdl_w={args.wdl_weight}) "
+        f"cp_clamp={args.cp_clamp}, cp_scale={args.target_cp_scale}, wdl_w={args.wdl_weight}, "
+        f"eg_w={args.endgame_weight}, qat_last={qat_epochs}, swa_last={swa_last}) "
         f"| Params={sum(p.numel() for p in model.parameters()):,}"
     )
 
@@ -844,17 +900,19 @@ def train_and_validate(args: argparse.Namespace) -> None:
     log_path = Path(args.log_out)
     log_path.parent.mkdir(parents=True, exist_ok=True)
     log_lines: list[str] = [
-        f"# CompactNNUE v2 H={model.hidden_size} buckets={model.buckets} psqt={model.use_psqt} "
+        f"# CompactNNUE v3 H={model.hidden_size} buckets={model.buckets} psqt={model.use_psqt} "
         f"psqt_buckets={model.psqt_buckets} QA={model.qa} QB={model.qb} EVAL_SCALE={model.eval_scale} "
         f"seed={args.seed} lr={args.lr}->{args.eta_min} warmup={args.warmup_epochs}ep "
         f"batch={args.batch_size} epochs={args.epochs} wd={args.weight_decay} "
-        f"cp_clamp={args.cp_clamp} target_cp_scale={args.target_cp_scale} wdl_w={args.wdl_weight}",
-        "epoch\ttrain_mse\tval_mse\tquant_val_mse\tquant_vs_float_mae_cp\tscale_ratio\telapsed_s",
+        f"cp_clamp={args.cp_clamp} target_cp_scale={args.target_cp_scale} wdl_w={args.wdl_weight} "
+        f"eg_w={args.endgame_weight} qat_epochs={qat_epochs} swa_last={swa_last}",
+        "epoch\ttrain_mse\tval_mse\tquant_val_mse\teg_q_val_mse\tquant_vs_float_mae_cp\tscale_ratio\tq_mode\telapsed_s",
     ]
 
-    best_val_mse = float("inf")
+    best_q_val_mse = float("inf")
     ckpt_path = Path(args.ckpt_out)
     ckpt_path.parent.mkdir(parents=True, exist_ok=True)
+    swa_states: list[dict[str, torch.Tensor]] = []
 
     init_m = evaluate_validation(
         model,
@@ -865,7 +923,8 @@ def train_and_validate(args: argparse.Namespace) -> None:
     )
     print(
         f"[val  0] val_MSE={init_m['val_mse']:.6f} | q_val_MSE={init_m['quant_val_mse']:.6f} "
-        f"| q_MAE={init_m['quant_float_mae_cp']:.2f}cp | cp_RMSE={init_m['val_cp_rmse']:.1f} | scale={init_m['scale_ratio']:.3f}"
+        f"| eg_q_MSE={init_m['eg_quant_val_mse']:.6f} | q_MAE={init_m['quant_float_mae_cp']:.2f}cp "
+        f"| cp_RMSE={init_m['val_cp_rmse']:.1f} | scale={init_m['scale_ratio']:.3f}"
     )
 
     model_cfg = {
@@ -882,6 +941,10 @@ def train_and_validate(args: argparse.Namespace) -> None:
 
     for epoch in range(1, args.epochs + 1):
         ep_t0 = time.perf_counter()
+        prev_qat = model.quant_aware
+        model.quant_aware = epoch >= qat_start
+        if model.quant_aware and not prev_qat:
+            print(f"[phase] Epoch {epoch}: enabling STE Quantization-Aware Fine-Tuning (final {args.epochs - epoch + 1} epochs)")
         model.train()
         train_loss_sum = 0.0
         n_batches = 0
@@ -894,9 +957,11 @@ def train_and_validate(args: argparse.Namespace) -> None:
                     model_cp,
                     white_cp,
                     white_wdl,
+                    piece_count=batch.piece_count,
                     wdl_weight=args.wdl_weight,
                     cp_clamp=args.cp_clamp,
                     target_cp_scale=args.target_cp_scale,
+                    endgame_weight=args.endgame_weight,
                 )
             prev_scale = scaler.get_scale()
             scaler.scale(loss).backward()
@@ -919,25 +984,29 @@ def train_and_validate(args: argparse.Namespace) -> None:
             target_cp_scale=args.target_cp_scale,
         )
 
+        if epoch >= swa_start:
+            swa_states.append({k: v.detach().cpu().clone() for k, v in model.state_dict().items()})
+
         improved = ""
-        if m["val_mse"] < best_val_mse:
-            best_val_mse = m["val_mse"]
+        if m["quant_val_mse"] < best_q_val_mse:
+            best_q_val_mse = m["quant_val_mse"]
             improved = " *"
             torch.save(
                 {"epoch": epoch, "config": model_cfg, "model": model.state_dict(), "metrics": m},
                 ckpt_path,
             )
 
+        q_mode = "qat" if model.quant_aware else "float"
         log_lines.append(
             f"{epoch}\t{train_mse:.8f}\t{m['val_mse']:.8f}\t{m['quant_val_mse']:.8f}\t"
-            f"{m['quant_float_mae_cp']:.4f}\t{m['scale_ratio']:.4f}\t{ep_time:.2f}"
+            f"{m['eg_quant_val_mse']:.8f}\t{m['quant_float_mae_cp']:.4f}\t{m['scale_ratio']:.4f}\t{q_mode}\t{ep_time:.2f}"
         )
         log_path.write_text("\n".join(log_lines) + "\n", encoding="utf-8")
 
         print(
-            f"[epoch {epoch:2d}/{args.epochs}] ({ep_time:.2f}s) "
-            f"train_MSE={train_mse:.6f} | val_MSE={m['val_mse']:.6f} | "
-            f"q_val_MSE={m['quant_val_mse']:.6f} | q_MAE={m['quant_float_mae_cp']:.2f}cp | "
+            f"[epoch {epoch:2d}/{args.epochs}] ({ep_time:.2f}s, {q_mode}) "
+            f"train={train_mse:.6f} | val={m['val_mse']:.6f} | q_val={m['quant_val_mse']:.6f} | "
+            f"eg_q={m['eg_quant_val_mse']:.6f} | q_MAE={m['quant_float_mae_cp']:.2f}cp | "
             f"scale={m['scale_ratio']:.3f}{improved}"
         )
 
@@ -951,15 +1020,46 @@ def train_and_validate(args: argparse.Namespace) -> None:
         target_cp_scale=args.target_cp_scale,
         eval_format_a=True,
     )
+    selected_label = f"best_ep_{best['epoch']}"
     print(
         f"[best ep {best['epoch']}] Format B ([-127,127], QA={model.qa}): "
-        f"q_val_MSE={final_m['quant_val_mse']:.6f} (q_MAE={final_m['quant_float_mae_cp']:.2f}cp) | "
-        f"Format A ([-46,46], QA=32): q_val_MSE={final_m['fmtA_val_mse']:.6f} "
-        f"(q_MAE={final_m['fmtA_float_mae_cp']:.2f}cp)"
+        f"q_val_MSE={final_m['quant_val_mse']:.6f} (eg_q={final_m['eg_quant_val_mse']:.6f}, "
+        f"q_MAE={final_m['quant_float_mae_cp']:.2f}cp) | Format A ([-46,46], QA=32): "
+        f"q_val_MSE={final_m['fmtA_val_mse']:.6f} (q_MAE={final_m['fmtA_float_mae_cp']:.2f}cp)"
     )
+
+    if len(swa_states) >= 2:
+        swa_sd = _average_state_dicts(swa_states)
+        model.load_state_dict({k: v.to(device) for k, v in swa_sd.items()})
+        model.post_step()
+        swa_m = evaluate_validation(
+            model,
+            store,
+            wdl_weight=args.wdl_weight,
+            cp_clamp=args.cp_clamp,
+            target_cp_scale=args.target_cp_scale,
+            eval_format_a=True,
+        )
+        print(
+            f"[SWA last {len(swa_states)}] q_val_MSE={swa_m['quant_val_mse']:.6f} "
+            f"(eg_q={swa_m['eg_quant_val_mse']:.6f}, q_MAE={swa_m['quant_float_mae_cp']:.2f}cp, "
+            f"scale={swa_m['scale_ratio']:.3f})"
+        )
+        if swa_m["quant_val_mse"] < final_m["quant_val_mse"]:
+            final_m = swa_m
+            selected_label = f"swa_last_{len(swa_states)}"
+            torch.save(
+                {"epoch": selected_label, "config": model_cfg, "model": model.state_dict(), "metrics": swa_m},
+                ckpt_path,
+            )
+            print(f"[select] SWA improved q_val_MSE -> exporting {selected_label}")
+        else:
+            model.load_state_dict(best["model"])
+            print(f"[select] Best single epoch ({selected_label}) beat SWA -> exporting {selected_label}")
+
     log_lines.append(
-        f"# best_epoch={best['epoch']} fmtB_q_val_mse={final_m['quant_val_mse']:.8f} "
-        f"fmtB_q_mae={final_m['quant_float_mae_cp']:.4f} "
+        f"# selected={selected_label} fmtB_q_val_mse={final_m['quant_val_mse']:.8f} "
+        f"eg_q_val_mse={final_m['eg_quant_val_mse']:.8f} fmtB_q_mae={final_m['quant_float_mae_cp']:.4f} "
         f"fmtA_q_val_mse={final_m['fmtA_val_mse']:.8f} fmtA_q_mae={final_m['fmtA_float_mae_cp']:.4f}"
     )
     log_path.write_text("\n".join(log_lines) + "\n", encoding="utf-8")
@@ -969,14 +1069,15 @@ def train_and_validate(args: argparse.Namespace) -> None:
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     ap = argparse.ArgumentParser(
-        description="Kaggle T4 GPU CompactNNUE v2 Trainer (H=48 + PSQT, Format B) & Exporter."
+        description="Kaggle T4 GPU CompactNNUE v3 Trainer (H=48 + PSQT, Endgame/QAT/SWA, Format B) & Exporter."
     )
     ap.add_argument("--tsv", type=str, default=DEFAULT_TSV)
     ap.add_argument("--cache-path", type=str, default=DEFAULT_CACHE_DIR)
     ap.add_argument("--cache-format", choices=("mmap", "npz", "pt"), default="mmap")
     ap.add_argument("--reprocess", action="store_true")
     ap.add_argument("--preprocess-only", action="store_true")
-    ap.add_argument("--no-bitboards", action="store_true")
+    ap.add_argument("--store-bitboards", action="store_true", help="Also store raw 12x uint64 bitboards in cache (not needed for training)")
+    ap.add_argument("--no-bitboards", action="store_true", help="Deprecated no-op (bitboards already omitted by default)")
     ap.add_argument("--val-frac", type=float, default=DEFAULT_VAL_FRAC)
     ap.add_argument("--seed", type=int, default=DEFAULT_SEED)
     ap.add_argument("--workers", type=int, default=max(1, min(8, os.cpu_count() or 4)))
@@ -996,19 +1097,22 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     ap.add_argument("--psqt-buckets", type=int, default=PSQT_BUCKETS)
     ap.add_argument("--no-quant-aware", action="store_true")
 
-    ap.add_argument("--epochs", type=int, default=75)
+    ap.add_argument("--epochs", type=int, default=85)
     ap.add_argument("--warmup-epochs", type=float, default=2.0)
     ap.add_argument("--batch-size", type=int, default=4096)
     ap.add_argument("--lr", type=float, default=3e-3)
     ap.add_argument("--eta-min", type=float, default=2e-5)
     ap.add_argument("--weight-decay", type=float, default=0.0)
-    ap.add_argument("--wdl-weight", type=float, default=0.10)
+    ap.add_argument("--wdl-weight", type=float, default=DEFAULT_WDL_WEIGHT)
     ap.add_argument("--cp-clamp", type=float, default=DEFAULT_CP_CLAMP)
     ap.add_argument("--target-cp-scale", type=float, default=DEFAULT_TARGET_CP_SCALE)
+    ap.add_argument("--endgame-weight", type=float, default=DEFAULT_ENDGAME_WEIGHT)
+    ap.add_argument("--qat-epochs", type=int, default=DEFAULT_QAT_EPOCHS)
+    ap.add_argument("--swa-last", type=int, default=DEFAULT_SWA_LAST)
 
-    ap.add_argument("--log-out", type=str, default="artifacts/train_log_v2.txt")
-    ap.add_argument("--ckpt-out", type=str, default="artifacts/sagax_nnue_v2_best.pt")
-    ap.add_argument("--out", type=str, default="artifacts/nnue_weights_v2.py")
+    ap.add_argument("--log-out", type=str, default="artifacts/train_log_v3.txt")
+    ap.add_argument("--ckpt-out", type=str, default="artifacts/sagax_nnue_v3_best.pt")
+    ap.add_argument("--out", type=str, default="artifacts/nnue_weights_v3.py")
     ap.add_argument("--parity-positions", type=int, default=1000)
 
     args, _ = ap.parse_known_args(argv)

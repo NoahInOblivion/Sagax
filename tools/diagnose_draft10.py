@@ -152,8 +152,15 @@ def run_section_2(mod10, boards: list[chess.Board]) -> None:
     print("=" * 76)
 
     sys.path.insert(0, str(ROOT / "artifacts"))
-    weights_name = "nnue_weights_v2" if (ROOT / "artifacts" / "nnue_weights_v2.py").is_file() and getattr(mod10, "PSQT_BUCKETS", 0) > 0 else "nnue_weights"
-    nw = importlib.import_module(weights_name)
+    nw = None
+    for cand in ("nnue_weights_v3", "nnue_weights_v2", "nnue_weights"):
+        if (ROOT / "artifacts" / f"{cand}.py").is_file():
+            m_cand = importlib.import_module(cand)
+            if getattr(m_cand, "FT_W_B91", None) == getattr(mod10, "FT_W_B91", None):
+                nw = m_cand
+                break
+    if nw is None:
+        nw = importlib.import_module("nnue_weights_v3" if (ROOT / "artifacts" / "nnue_weights_v3.py").is_file() else "nnue_weights_v2")
 
     ft_w, ft_b, out_w, out_b, psqt = nw.decode_weights()
     ft_flat = ft_w.reshape(-1)
@@ -276,7 +283,7 @@ def run_section_3(mod95, mod10, boards: list[chess.Board]) -> None:
         eg_c11 = float(np.corrcoef(e10[:n_sf][eg_mask], sf_cp[eg_mask])[0, 1]) if eg_mask.sum() > 2 else float("nan")
         eg_c95 = float(np.corrcoef(e95[:n_sf][eg_mask], sf_cp[eg_mask])[0, 1]) if eg_mask.sum() > 2 else float("nan")
         print(
-            f"    Draft 11 NNUE vs SF: wp_MSE={np.mean((d10_wp - sf_wp)**2):.5f} | "
+            f"    Draft 13 NNUE vs SF: wp_MSE={np.mean((d10_wp - sf_wp)**2):.5f} | "
             f"cp_MAE={np.mean(np.abs(e10[:n_sf] - sf_cp)):.1f} | corr={np.corrcoef(e10[:n_sf], sf_cp)[0,1]:.4f} | "
             f"endgame_corr={eg_c11:.4f} (n={int(eg_mask.sum())})"
         )
@@ -284,6 +291,50 @@ def run_section_3(mod95, mod10, boards: list[chess.Board]) -> None:
             f"    Draft 9.5 HCE vs SF: wp_MSE={np.mean((d95_wp - sf_wp)**2):.5f} | "
             f"cp_MAE={np.mean(np.abs(e95[:n_sf] - sf_cp)):.1f} | corr={np.corrcoef(e95[:n_sf], sf_cp)[0,1]:.4f} | "
             f"endgame_corr={eg_c95:.4f} (n={int(eg_mask.sum())})"
+        )
+
+        # Quiet 250-pos Stockfish check (no-capture non-check positions)
+        q_rng = random.Random(2026)
+        q_boards: list[chess.Board] = []
+        for qi in range(1500):
+            qb = chess.Board.from_chess960_pos((qi * 19 + 7) % 960)
+            for _ in range(q_rng.randint(6, 120)):
+                if qb.is_game_over():
+                    break
+                qms = list(qb.legal_moves)
+                qcaps = [mv for mv in qms if qb.is_capture(mv)]
+                qb.push(q_rng.choice(qcaps) if (qcaps and q_rng.random() < 0.35) else q_rng.choice(qms))
+            if not qb.is_game_over() and not qb.is_check() and not any(qb.is_capture(mv) for mv in qb.legal_moves):
+                q_boards.append(qb)
+            if len(q_boards) >= 250:
+                break
+        q_sf = np.empty(len(q_boards), dtype=np.float64)
+        engine = chess.engine.SimpleEngine.popen_uci(str(SF_PATH))
+        engine.configure({"Threads": 1, "Hash": 16})
+        try:
+            for qi, qb in enumerate(q_boards):
+                qinfo = engine.analyse(qb, chess.engine.Limit(nodes=5000))
+                qsc = qinfo["score"].pov(qb.turn)
+                q_sf[qi] = max(-1500.0, min(1500.0, float(qsc.score(mate_score=2000))))
+        finally:
+            engine.quit()
+        q_e13 = np.array([nnue_eval_fresh(mod10, qb) for qb in q_boards], dtype=np.float64)
+        q_e95 = np.array([mod95._evaluate_standard(qb) for qb in q_boards], dtype=np.float64)
+        q_pcs = np.array([qb.occupied.bit_count() for qb in q_boards])
+        q_eg = q_pcs <= 10
+        q_sf_wp = 1.0 / (1.0 + np.exp(-q_sf * scale))
+        q_13_wp = 1.0 / (1.0 + np.exp(-q_e13 * scale))
+        q_95_wp = 1.0 / (1.0 + np.exp(-q_e95 * scale))
+        print(f"\n  Quiet Stockfish Benchmark (no-capture non-check, N={len(q_boards)}, SF std={q_sf.std():.1f} cp):")
+        print(
+            f"    Draft 13 NNUE (std={q_e13.std():.1f} cp): wp_MSE={np.mean((q_13_wp - q_sf_wp)**2):.5f} | "
+            f"cp_MAE={np.mean(np.abs(q_e13 - q_sf)):.1f} | corr={np.corrcoef(q_e13, q_sf)[0,1]:.4f} | "
+            f"endgame_corr={np.corrcoef(q_e13[q_eg], q_sf[q_eg])[0,1]:.4f} (n={int(q_eg.sum())})"
+        )
+        print(
+            f"    Draft 9.5 HCE (std={q_e95.std():.1f} cp): wp_MSE={np.mean((q_95_wp - q_sf_wp)**2):.5f} | "
+            f"cp_MAE={np.mean(np.abs(q_e95 - q_sf)):.1f} | corr={np.corrcoef(q_e95, q_sf)[0,1]:.4f} | "
+            f"endgame_corr={np.corrcoef(q_e95[q_eg], q_sf[q_eg])[0,1]:.4f} (n={int(q_eg.sum())})"
         )
 
 
@@ -385,12 +436,21 @@ def _instrumented_depth5(mod, is_d10: bool, disable_corr: bool = False) -> dict[
         f"{ind*3}if score >= beta:\n{ind*4}self.fail_highs += 1\n{ind*4}self.first_move_fh += 1\n{ind*4}if tt_quiet and ply < MAX_PLY:",
         "tt_fh",
     )
-    patched = must_replace(
-        patched,
-        f"{ind*3}if kind == 3:\n{ind*4}if moves_tried > 0 and best_score > -MATE_THRESHOLD and (\n{ind*5}(can_lmp and len(quiet_searched) >= lmp_limit) or (can_futility and static_eval + 105 * depth <= alpha)\n{ind*4}):",
-        f"{ind*3}if kind == 3:\n{ind*4}lmp_hit = can_lmp and len(quiet_searched) >= lmp_limit\n{ind*4}fut_hit = can_futility and static_eval + 105 * depth <= alpha\n{ind*4}if moves_tried > 0 and best_score > -MATE_THRESHOLD and (lmp_hit or fut_hit):\n{ind*5}if lmp_hit:\n{ind*6}self.lmp_prunes += 1\n{ind*5}else:\n{ind*6}self.fut_prunes += 1",
-        "lmp_fut",
-    )
+    d12_lmp = f"{ind*3}elif kind == 3:\n{ind*4}if moves_tried > 0 and best_score > -MATE_THRESHOLD:\n{ind*5}if (can_lmp and (len(quiet_searched) >= lmp_limit or aux < hist_prune_lim)) or (can_futility and static_eval + 95 * depth <= alpha):"
+    if d12_lmp in patched:
+        patched = must_replace(
+            patched,
+            d12_lmp,
+            f"{ind*3}elif kind == 3:\n{ind*4}if moves_tried > 0 and best_score > -MATE_THRESHOLD:\n{ind*5}lmp_hit = can_lmp and (len(quiet_searched) >= lmp_limit or aux < hist_prune_lim)\n{ind*5}fut_hit = can_futility and static_eval + 95 * depth <= alpha\n{ind*5}if lmp_hit:\n{ind*6}self.lmp_prunes += 1\n{ind*5}elif fut_hit:\n{ind*6}self.fut_prunes += 1\n{ind*5}if lmp_hit or fut_hit:",
+            "lmp_fut_d12",
+        )
+    else:
+        patched = must_replace(
+            patched,
+            f"{ind*3}if kind == 3:\n{ind*4}if moves_tried > 0 and best_score > -MATE_THRESHOLD and (\n{ind*5}(can_lmp and len(quiet_searched) >= lmp_limit) or (can_futility and static_eval + 105 * depth <= alpha)\n{ind*4}):",
+            f"{ind*3}if kind == 3:\n{ind*4}lmp_hit = can_lmp and len(quiet_searched) >= lmp_limit\n{ind*4}fut_hit = can_futility and static_eval + 105 * depth <= alpha\n{ind*4}if moves_tried > 0 and best_score > -MATE_THRESHOLD and (lmp_hit or fut_hit):\n{ind*5}if lmp_hit:\n{ind*6}self.lmp_prunes += 1\n{ind*5}else:\n{ind*6}self.fut_prunes += 1",
+            "lmp_fut",
+        )
     patched = must_replace(
         patched,
         f"{ind*5}if reduction > 0 and score > alpha:\n{ind*6}score = -self.negamax(next_depth, -alpha - 1, -alpha, ply + 1, move, True, c_exts, c_rsq, c_rval)",
