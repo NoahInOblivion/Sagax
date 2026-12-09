@@ -64,7 +64,7 @@ NNUE_H = 48
 NNUE_BUCKETS = 8
 QA = 64
 QB = 64
-EVAL_SCALE = 400
+EVAL_SCALE = 270
 NNUE_SHIFT = 18  # QA * QA * QB == 262,144 == 1 << 18
 
 ALPHA_91 = '!#$%&()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[]^_`abcdefghijklmnopqrstuvwxyz{|}~'
@@ -376,7 +376,21 @@ class _Searcher:
   def _nnue_head(b: chess.Board, acc: np.ndarray) -> int:
     c = acc.clip(0, QA)
     bkt = min(7, max(0, (b.occupied.bit_count() - 2) >> 2))
-    return ((int((c * c) @ _OUT_W_BY_TURN[int(b.turn)][bkt]) + OUT_B[bkt]) * EVAL_SCALE) >> NNUE_SHIFT
+    score = ((int((c * c) @ _OUT_W_BY_TURN[int(b.turn)][bkt]) + OUT_B[bkt]) * EVAL_SCALE) >> NNUE_SHIFT
+    if (score >= 300 or score <= -300) and (
+      b.knights.bit_count() + b.bishops.bit_count() + 2 * b.rooks.bit_count() + 4 * b.queens.bit_count() <= 6
+    ):
+      ok_bb = b.kings & b.occupied_co[b.turn]
+      ek_bb = b.kings & b.occupied_co[not b.turn]
+      ok_sq = (ok_bb & -ok_bb).bit_length() - 1
+      ek_sq = (ek_bb & -ek_bb).bit_length() - 1
+      lose_sq = ek_sq if score > 0 else ok_sq
+      lf, lr = lose_sq & 7, lose_sq >> 3
+      mop = (max(3 - lf, lf - 4) + max(3 - lr, lr - 4)) * 14 + (
+        14 - abs((ok_sq & 7) - (ek_sq & 7)) - abs((ok_sq >> 3) - (ek_sq >> 3))
+      ) * 7
+      score += mop if score > 0 else -mop
+    return score
 
   def _nnue_push_null(self, ply: int) -> None:
     np_ply = ply + 1
@@ -1348,7 +1362,7 @@ if __name__ == "__main__":
   import random
 
   bot_bytes = os.path.getsize(__file__)
-  print(f"Sagax Draft 10 self-check: file={bot_bytes:,} bytes (< 95,000), import={_IMPORT_ELAPSED:.4f}s (< 5.0s)")
+  print(f"Sagax Draft 10.1 self-check: file={bot_bytes:,} bytes (< 95,000), import={_IMPORT_ELAPSED:.4f}s (< 5.0s)")
   rng = random.Random(2026)
   test_ids = [rng.randint(0, 959) for _ in range(5)]
 

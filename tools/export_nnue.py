@@ -1,16 +1,16 @@
 #!/usr/bin/env python3
 """
-Deterministic Format-B NNUE Exporter & Parity Verifier for Sagax (H=48).
+Deterministic Format-B NNUE Exporter & Parity Verifier for Sagax (H=48 + PSQT).
 
 Exports quantized `CompactNNUE` weights into `artifacts/nnue_weights.py`:
-  - `FT_W` (`int8` [-127, 127]) and `OUT_W` (`int8` [-127, 127]) packed via
-    zero-module Format B (4 int8 bytes -> 5 printable base-91 ASCII chars).
-  - `FT_B` (48 `int16`s, scaled by QA) and `OUT_B` (8 `int32`s, scaled by
-    QA * QA * QB) stored as plain Python integer tuples.
-  - Optional 8-bucket mirrored `PSQT` (`int8`, scaled by `PSQT_SCALE`) when
-    trained with `--psqt`.
-  - Plain, readable NumPy decoder (imports ONLY `numpy`, zero encoder/compression
-    imports such as `base64`/`zlib`/`lzma`/`pickle`) and `FT_BOTH[4][768, 2*H]`.
+  - `FT_W` (`704 x H`, `int8 [-127, 127]`) and `OUT_W` (`8 x 2H`, `int8 [-127, 127]`)
+    packed via zero-module Format B (4 bytes -> 5 printable base-91 ASCII chars).
+  - Optional mirrored `PSQT` (`336 x 4`, `int16`, exact 1 cp resolution) packed
+    via the same Format-B decoder (`+3,360` bytes -> projected `bot.py` ~96.6 KB).
+  - Plain integer tuples `FT_B` (`int16` scaled by `QA`) and `OUT_B` (`int32`
+    scaled by `QA * QA * QB`).
+  - Plain, readable NumPy decoder (imports ONLY `numpy`, zero compression/encoder
+    imports) and `FT_BOTH[4][768, 2*H + psqt_buckets]`.
 
 Verifies `max_abs_diff == 0` between PyTorch quantized eval and standalone
 NumPy Format-B runtime eval across 1,000 random Chess960 positions.
@@ -33,11 +33,11 @@ PAD_704 = 704
 NUM_OWN_336 = 336
 PAD_OWN_336 = 336
 NUM_BUCKETS = 8
+PSQT_BUCKETS = 4
 DEFAULT_QA = 64
 DEFAULT_QB = 64
 DEFAULT_EVAL_SCALE = 400
 DEFAULT_FT_MAX_INT = 127
-DEFAULT_PSQT_SCALE = 16
 
 # 91 printable ASCII chars from chr(32..126) excluding ' ', '"', "'", '\'
 ALPHA_91 = "".join(chr(c) for c in range(32, 127) if c not in (32, 34, 39, 92))
@@ -79,10 +79,11 @@ def build_raw_to_704_tables() -> tuple[np.ndarray, np.ndarray]:
     return map_w, map_b
 
 
-def build_ft_both(ft_w: np.ndarray) -> np.ndarray:
-    """Expand `ft_w[704, H]` into `FT_BOTH[4][768, 2*H]` (`np.int32`) for all 4 king-side modes."""
+def build_ft_both(ft_w: np.ndarray, psqt: np.ndarray | None = None) -> np.ndarray:
+    """Expand `ft_w[704, H]` (and optional `psqt[336, P]`) into `FT_BOTH[4][768, 2*H + P]`."""
     h = int(ft_w.shape[1])
-    ft_both = np.zeros((4, 768, 2 * h), dtype=np.int32)
+    p = int(psqt.shape[1]) if psqt is not None else 0
+    ft_both = np.zeros((4, 768, 2 * h + p), dtype=np.int32)
     for mode in range(4):
         w_flip = 7 if (mode & 1) else 0
         b_flip = 63 if (mode & 2) else 56
@@ -95,13 +96,17 @@ def build_ft_both(ft_w: np.ndarray) -> np.ndarray:
                 if wf >= 0:
                     ft_both[mode, raw_idx, :h] = ft_w[wf]
                 if bf >= 0:
-                    ft_both[mode, raw_idx, h:] = ft_w[bf]
+                    ft_both[mode, raw_idx, h : 2 * h] = ft_w[bf]
+                if psqt is not None:
+                    if pt12 < 6 and wf >= 0:
+                        ft_both[mode, raw_idx, 2 * h :] = psqt[wf]
+                    elif pt12 >= 6 and bf >= 0:
+                        ft_both[mode, raw_idx, 2 * h :] = -psqt[bf]
     return np.ascontiguousarray(ft_both)
 
 
-def encode_int8_b91(arr: np.ndarray) -> str:
-    """Pack an `int8` array (4 weights -> 5 base-91 ASCII chars)."""
-    raw = np.ascontiguousarray(arr.astype(np.int8)).tobytes()
+def encode_bytes_b91(raw: bytes) -> str:
+    """Pack raw bytes (4 bytes -> 5 base-91 ASCII chars)."""
     pad = (-len(raw)) % 4
     u32 = np.frombuffer(raw + (b"\x00" * pad), dtype="<u4")
     chars: list[str] = []
@@ -113,13 +118,13 @@ def encode_int8_b91(arr: np.ndarray) -> str:
     return "".join(chars)
 
 
-def decode_int8_b91(s: str, count: int) -> np.ndarray:
-    """Plain NumPy decoder matching the emitted `artifacts/nnue_weights.py` decoder."""
+def decode_bytes_b91(s: str, n_bytes: int) -> bytes:
+    """Plain NumPy base-91 decoder (zero extra module imports)."""
     lut = np.empty(128, dtype=np.int64)
     lut[np.frombuffer(ALPHA_91.encode("ascii"), dtype=np.uint8)] = np.arange(91, dtype=np.int64)
     d = lut[np.frombuffer(s.encode("ascii"), dtype=np.uint8)].reshape(-1, 5)
     u32 = (d[:, 0] + d[:, 1] * 91 + d[:, 2] * 8281 + d[:, 3] * 753571 + d[:, 4] * 68574961).astype("<u4")
-    return np.frombuffer(u32.tobytes()[:count], dtype=np.int8).astype(np.int32)
+    return u32.tobytes()[:n_bytes]
 
 
 def quantize_weights(
@@ -132,7 +137,6 @@ def quantize_weights(
     ft_max_int: int = DEFAULT_FT_MAX_INT,
     out_max_int: int = DEFAULT_FT_MAX_INT,
     psqt_f: np.ndarray | None = None,
-    psqt_scale: int = DEFAULT_PSQT_SCALE,
 ) -> dict[str, np.ndarray]:
     """Quantize float weights to integer arrays matching `CompactNNUE`."""
     ft_w_q = np.clip(np.round(ft_w_f[:NUM_ACTIVE_704] * qa), -ft_max_int, ft_max_int).astype(np.int8)
@@ -146,13 +150,13 @@ def quantize_weights(
         "out_b": out_b_q,
     }
     if psqt_f is not None:
-        psqt_q = np.clip(np.round(psqt_f[:NUM_OWN_336] / float(psqt_scale)), -127, 127).astype(np.int8)
+        psqt_q = np.clip(np.round(psqt_f[:NUM_OWN_336]), -32767, 32767).astype("<i2")
         out["psqt"] = psqt_q
     return out
 
 
 class NumpyNNUERuntime:
-    """Standalone NumPy Format-B runtime evaluator using `FT_BOTH[4][768, 2*H]`."""
+    """Standalone NumPy Format-B runtime evaluator using `FT_BOTH[4][768, 2*H + P]`."""
 
     def __init__(
         self,
@@ -164,17 +168,20 @@ class NumpyNNUERuntime:
         qb: int = DEFAULT_QB,
         eval_scale: int = DEFAULT_EVAL_SCALE,
         psqt: np.ndarray | None = None,
-        psqt_scale: int = DEFAULT_PSQT_SCALE,
     ) -> None:
         self.h = int(ft_w.shape[1])
         self.buckets = int(out_w.shape[0])
+        self.psqt_buckets = int(psqt.shape[1]) if psqt is not None else 0
         self.qa = int(qa)
         self.qb = int(qb)
         self.eval_scale = int(eval_scale)
         self.denom = self.qa * self.qa * self.qb
 
-        self.ft_both = build_ft_both(ft_w.astype(np.int32, copy=False))
-        self.ft_b2 = np.ascontiguousarray(np.concatenate([ft_b, ft_b]).astype(np.int32))
+        self.ft_both = build_ft_both(ft_w.astype(np.int32, copy=False), psqt.astype(np.int32, copy=False) if psqt is not None else None)
+        b_list = [ft_b.astype(np.int32), ft_b.astype(np.int32)]
+        if self.psqt_buckets > 0:
+            b_list.append(np.zeros(self.psqt_buckets, dtype=np.int32))
+        self.ft_b2 = np.ascontiguousarray(np.concatenate(b_list))
         self.out_b = [int(v) for v in out_b.reshape(-1)]
 
         out_w_i32 = out_w.astype(np.int32, copy=False)
@@ -183,21 +190,10 @@ class NumpyNNUERuntime:
         out_w_stm[0, :, : self.h] = out_w_i32[:, self.h :]
         out_w_stm[0, :, self.h :] = out_w_i32[:, : self.h]
         self.out_w_stm = np.ascontiguousarray(out_w_stm)
-        self.acc = np.empty(2 * self.h, dtype=np.int32)
-
-        self.psqt_scale = int(psqt_scale)
-        if psqt is not None:
-            ps_i32 = psqt.astype(np.int32, copy=False)
-            self.psqt_pad = np.vstack([ps_i32, np.zeros((1, self.buckets), dtype=np.int32)])
-            self.map_w, self.map_b = build_raw_to_704_tables()
-        else:
-            self.psqt_pad = None
-            self.map_w = None
-            self.map_b = None
+        self.acc = np.empty(2 * self.h + self.psqt_buckets, dtype=np.int32)
 
     @classmethod
     def from_weights_module(cls, weights_py: Path) -> "NumpyNNUERuntime":
-        """Load directly from exported `artifacts/nnue_weights.py`."""
         spec = importlib.util.spec_from_file_location("_exported_nnue_weights", weights_py)
         if spec is None or spec.loader is None:
             raise ImportError(f"Cannot load module from {weights_py}")
@@ -213,11 +209,9 @@ class NumpyNNUERuntime:
             qb=mod.QB,
             eval_scale=mod.EVAL_SCALE,
             psqt=psqt,
-            psqt_scale=getattr(mod, "PSQT_SCALE", DEFAULT_PSQT_SCALE),
         )
 
     def evaluate_board_stm(self, board: chess.Board) -> int:
-        """Evaluate `board` from side-to-move's perspective in centipawns."""
         wk_sq = board.king(chess.WHITE)
         bk_sq = board.king(chess.BLACK)
         mode = (1 if (wk_sq is not None and (wk_sq & 7) >= 4) else 0) | (
@@ -246,19 +240,14 @@ class NumpyNNUERuntime:
                 bb ^= lsb
                 acc += ft_m[b_base + sq]
 
-        bkt = min(self.buckets - 1, max(0, (board.occupied.bit_count() - 2) >> 2))
-        c = acc.clip(0, self.qa)
-        # Cast dot to Python int BEFORE multiplying by EVAL_SCALE to guarantee zero int32 overflow.
+        pc = board.occupied.bit_count()
+        bkt = min(self.buckets - 1, max(0, (pc - 2) >> 2))
+        c = acc[: 2 * self.h].clip(0, self.qa)
         score = (int((c * c) @ self.out_w_stm[1 if board.turn == chess.WHITE else 0, bkt]) + self.out_b[bkt]) * self.eval_scale // self.denom
-
-        if self.psqt_pad is not None:
-            toks, stm, _, _, _ = _board_to_raw_tokens(board)
-            assert self.map_w is not None and self.map_b is not None
-            w_idx = np.minimum(self.map_w[mode & 1, toks], PAD_OWN_336)
-            b_idx = np.minimum(self.map_b[(mode >> 1) & 1, toks], PAD_OWN_336)
-            stm_i, nstm_i = (w_idx, b_idx) if stm == 1 else (b_idx, w_idx)
-            ps_diff = int(self.psqt_pad[stm_i, bkt].sum() - self.psqt_pad[nstm_i, bkt].sum())
-            score += ps_diff * self.psqt_scale
+        if self.psqt_buckets > 0:
+            pb = min(self.psqt_buckets - 1, max(0, (pc - 2) // ((32 + self.psqt_buckets - 1) // self.psqt_buckets)))
+            ps_w = int(acc[2 * self.h + pb])
+            score += ps_w if board.turn == chess.WHITE else -ps_w
         return score
 
     def evaluate_board_white(self, board: chess.Board) -> int:
@@ -297,7 +286,6 @@ def generate_weights_module_source(
     qa: int = DEFAULT_QA,
     qb: int = DEFAULT_QB,
     eval_scale: int = DEFAULT_EVAL_SCALE,
-    psqt_scale: int = DEFAULT_PSQT_SCALE,
 ) -> str:
     """Emit `artifacts/nnue_weights.py` with Format B strings + plain bias tuples + NumPy decoder."""
     ft_w = q["ft_w"]
@@ -308,11 +296,16 @@ def generate_weights_module_source(
 
     h = int(ft_w.shape[1])
     buckets = int(out_w.shape[0])
-    ft_w_b91 = encode_int8_b91(ft_w)
-    out_w_b91 = encode_int8_b91(out_w)
+    psqt_buckets = int(psqt.shape[1]) if psqt is not None else 0
+    ft_w_b91 = encode_bytes_b91(np.ascontiguousarray(ft_w).tobytes())
+    out_w_b91 = encode_bytes_b91(np.ascontiguousarray(out_w).tobytes())
     ft_b_tup = "(" + ",".join(str(int(v)) for v in ft_b.reshape(-1)) + ")"
     out_b_tup = "(" + ",".join(str(int(v)) for v in out_b.reshape(-1)) + ")"
-    psqt_line = f'PSQT_B91 = "{encode_int8_b91(psqt)}"' if psqt is not None else "PSQT_B91 = None"
+    psqt_line = (
+        f'PSQT_B91 = "{encode_bytes_b91(np.ascontiguousarray(psqt.astype("<i2")).tobytes())}"'
+        if psqt is not None
+        else "PSQT_B91 = None"
+    )
 
     return f'''"""Auto-generated Format-B NNUE weights & zero-module NumPy decoder for Sagax."""
 
@@ -320,10 +313,10 @@ import numpy as np
 
 NNUE_H = {h}
 NNUE_BUCKETS = {buckets}
+PSQT_BUCKETS = {psqt_buckets}
 QA = {qa}
 QB = {qb}
 EVAL_SCALE = {eval_scale}
-PSQT_SCALE = {psqt_scale}
 
 ALPHA_91 = {ALPHA_91!r}
 FT_B = {ft_b_tup}
@@ -333,21 +326,25 @@ OUT_W_B91 = "{out_w_b91}"
 {psqt_line}
 
 
-def _decode_b91_int8(s: str, count: int) -> np.ndarray:
+def _decode_b91_bytes(s: str, n_bytes: int) -> bytes:
     lut = np.empty(128, dtype=np.int64)
     lut[np.frombuffer(ALPHA_91.encode("ascii"), dtype=np.uint8)] = np.arange(91, dtype=np.int64)
     d = lut[np.frombuffer(s.encode("ascii"), dtype=np.uint8)].reshape(-1, 5)
     u32 = (d[:, 0] + d[:, 1] * 91 + d[:, 2] * 8281 + d[:, 3] * 753571 + d[:, 4] * 68574961).astype("<u4")
-    return np.frombuffer(u32.tobytes()[:count], dtype=np.int8).astype(np.int32)
+    return u32.tobytes()[:n_bytes]
 
 
 def decode_weights() -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray | None]:
     """Decode Format-B packed weights and plain bias tuples into `np.int32` arrays."""
-    ft_w = _decode_b91_int8(FT_W_B91, 704 * NNUE_H).reshape(704, NNUE_H)
+    ft_w = np.frombuffer(_decode_b91_bytes(FT_W_B91, 704 * NNUE_H), dtype=np.int8).astype(np.int32).reshape(704, NNUE_H)
     ft_b = np.array(FT_B, dtype=np.int32)
-    out_w = _decode_b91_int8(OUT_W_B91, NNUE_BUCKETS * 2 * NNUE_H).reshape(NNUE_BUCKETS, 2 * NNUE_H)
+    out_w = np.frombuffer(_decode_b91_bytes(OUT_W_B91, NNUE_BUCKETS * 2 * NNUE_H), dtype=np.int8).astype(np.int32).reshape(NNUE_BUCKETS, 2 * NNUE_H)
     out_b = np.array(OUT_B, dtype=np.int32)
-    psqt = _decode_b91_int8(PSQT_B91, 336 * NNUE_BUCKETS).reshape(336, NNUE_BUCKETS) if PSQT_B91 else None
+    psqt = (
+        np.frombuffer(_decode_b91_bytes(PSQT_B91, 336 * PSQT_BUCKETS * 2), dtype="<i2").astype(np.int32).reshape(336, PSQT_BUCKETS)
+        if PSQT_B91
+        else None
+    )
     return ft_w, ft_b, out_w, out_b, psqt
 
 
@@ -363,10 +360,11 @@ def feat_704_index(pt12: int, sq: int) -> int:
     return 384 + (pt12 - 7) * 64 + sq
 
 
-def build_ft_both(ft_w: np.ndarray) -> np.ndarray:
-    """Expand `ft_w[704, H]` into `FT_BOTH[4][768, 2*H]` (`np.int32`)."""
+def build_ft_both(ft_w: np.ndarray, psqt: np.ndarray | None = None) -> np.ndarray:
+    """Expand `ft_w[704, H]` (and optional `psqt[336, P]`) into `FT_BOTH[4][768, 2*H + P]`."""
     h = int(ft_w.shape[1])
-    ft_both = np.zeros((4, 768, 2 * h), dtype=np.int32)
+    p = int(psqt.shape[1]) if psqt is not None else 0
+    ft_both = np.zeros((4, 768, 2 * h + p), dtype=np.int32)
     for mode in range(4):
         w_flip = 7 if (mode & 1) else 0
         b_flip = 63 if (mode & 2) else 56
@@ -379,7 +377,12 @@ def build_ft_both(ft_w: np.ndarray) -> np.ndarray:
                 if wf >= 0:
                     ft_both[mode, raw_idx, :h] = ft_w[wf]
                 if bf >= 0:
-                    ft_both[mode, raw_idx, h:] = ft_w[bf]
+                    ft_both[mode, raw_idx, h : 2 * h] = ft_w[bf]
+                if psqt is not None:
+                    if pt12 < 6 and wf >= 0:
+                        ft_both[mode, raw_idx, 2 * h :] = psqt[wf]
+                    elif pt12 >= 6 and bf >= 0:
+                        ft_both[mode, raw_idx, 2 * h :] = -psqt[bf]
     return np.ascontiguousarray(ft_both)
 '''
 
@@ -390,7 +393,6 @@ def verify_quantized_parity(
     qa: int = DEFAULT_QA,
     qb: int = DEFAULT_QB,
     eval_scale: int = DEFAULT_EVAL_SCALE,
-    psqt_scale: int = DEFAULT_PSQT_SCALE,
     num_positions: int = 1000,
     seed: int = 2026,
     torch_model: Any | None = None,
@@ -464,9 +466,11 @@ def verify_quantized_parity(
             bkt = min(out_w_64.shape[0] - 1, max(0, (pc - 2) >> 2))
             stm_cp = ((int(act @ out_w_64[bkt]) + int(out_b_64[bkt])) * eval_scale) // denom
             if psqt_pad is not None:
+                pb_cnt = psqt_pad.shape[1]
+                pb = min(pb_cnt - 1, max(0, (pc - 2) // ((32 + pb_cnt - 1) // pb_cnt)))
                 ps_s = np.minimum(stm_idx, PAD_OWN_336)
                 ps_n = np.minimum(nstm_idx, PAD_OWN_336)
-                stm_cp += int(psqt_pad[ps_s, bkt].sum() - psqt_pad[ps_n, bkt].sum()) * psqt_scale
+                stm_cp += int(psqt_pad[ps_s, pb].sum() - psqt_pad[ps_n, pb].sum())
             ref_preds[i] = stm_cp if s == 1 else -stm_cp
         max_diff = int(np.max(np.abs(ref_preds - np_preds)))
 
@@ -488,7 +492,6 @@ def export_from_arrays(
     ft_max_int: int = DEFAULT_FT_MAX_INT,
     out_max_int: int = DEFAULT_FT_MAX_INT,
     psqt_f: np.ndarray | None = None,
-    psqt_scale: int = DEFAULT_PSQT_SCALE,
     parity_positions: int = 1000,
     torch_model: Any | None = None,
 ) -> Path:
@@ -502,11 +505,8 @@ def export_from_arrays(
         ft_max_int=ft_max_int,
         out_max_int=out_max_int,
         psqt_f=psqt_f,
-        psqt_scale=psqt_scale,
     )
-    src = generate_weights_module_source(
-        q, qa=qa, qb=qb, eval_scale=eval_scale, psqt_scale=psqt_scale
-    )
+    src = generate_weights_module_source(q, qa=qa, qb=qb, eval_scale=eval_scale)
     out_path.parent.mkdir(parents=True, exist_ok=True)
     out_path.write_text(src, encoding="utf-8")
     n_bytes = len(src.encode("utf-8"))
@@ -517,7 +517,6 @@ def export_from_arrays(
         qa=qa,
         qb=qb,
         eval_scale=eval_scale,
-        psqt_scale=psqt_scale,
         num_positions=parity_positions,
         torch_model=torch_model,
     )
@@ -546,8 +545,8 @@ def export_checkpoint(
         eval_scale=int(cfg.get("eval_scale", DEFAULT_EVAL_SCALE)),
         ft_max_int=int(cfg.get("ft_max_int", DEFAULT_FT_MAX_INT)),
         out_max_int=int(cfg.get("out_max_int", DEFAULT_FT_MAX_INT)),
-        use_psqt=bool(cfg.get("use_psqt", False)),
-        psqt_scale=int(cfg.get("psqt_scale", DEFAULT_PSQT_SCALE)),
+        use_psqt=bool(cfg.get("use_psqt", True)),
+        psqt_buckets=int(cfg.get("psqt_buckets", PSQT_BUCKETS)),
         quant_aware=True,
     )
     model.load_state_dict(ckpt["model"])
@@ -564,7 +563,6 @@ def export_checkpoint(
         ft_max_int=model.ft_max_int,
         out_max_int=model.out_max_int,
         psqt_f=model.psqt.weight.detach().cpu().numpy() if model.psqt is not None else None,
-        psqt_scale=model.psqt_scale,
         parity_positions=parity_positions,
         torch_model=model,
     )
@@ -572,8 +570,8 @@ def export_checkpoint(
 
 def main() -> None:
     ap = argparse.ArgumentParser(description="Export CompactNNUE checkpoint to Format-B weights module.")
-    ap.add_argument("--ckpt", type=str, default="artifacts/sagax_nnue_h48_best.pt")
-    ap.add_argument("--out", type=str, default="artifacts/nnue_weights.py")
+    ap.add_argument("--ckpt", type=str, default="artifacts/sagax_nnue_v2_best.pt")
+    ap.add_argument("--out", type=str, default="artifacts/nnue_weights_v2.py")
     ap.add_argument("--parity-positions", type=int, default=1000)
     args = ap.parse_args()
     export_checkpoint(Path(args.ckpt), Path(args.out), parity_positions=args.parity_positions)

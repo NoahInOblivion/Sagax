@@ -1,24 +1,15 @@
 #!/usr/bin/env python3
 """
-Kaggle T4 GPU Training Harness for Sagax `CompactNNUE` (H=48, Format B).
+Kaggle T4 GPU Training Harness v2 for Sagax `CompactNNUE` (H=48 + PSQT, Format B).
 
-Parses `/kaggle/working/chess960_40k.tsv` (`fen \\t white_cp \\t white_wdl`) once
-into a compact binary cache (`.npy` memmap directory, `.npz`, or `.pt`) with a
-deterministic 95/5 train/val split (seed 2026) so epoch load time is < 5s on T4.
-
-Architecture (`CompactNNUE`):
-  - 704 active features per perspective:
-      King-file-canonicalized (`sq ^ 7` if own king on E..H), dropping
-      32 impossible rank-1/8 pawns and 32 mirrored own-king E..H squares.
-  - Dual-perspective `(704 -> 48)x2 -> 1` with SCReLU (`clamp(acc, 0, 1) ** 2`),
-    8 piece-count output buckets (`min(7, max(0, (piece_count - 2) // 4))`),
-    and optional `--psqt` 8-bucket mirrored PSQT skip.
-  - Quantization-aware training (`QA=64, QB=64, EVAL_SCALE=400`, FT_W & OUT_W
-    clamped for `int8 [-127, 127]` Format B packing; FT_B & OUT_B exact tuples).
-  - Anchored chess logistic loss (`SCALE = ln(10)/400`, `weight_decay=0.0`).
-  - Saves proof-of-training bundle (`artifacts/train_log.txt`,
-    `artifacts/sagax_nnue_h48_best.pt`, `artifacts/nnue_weights.py`) and
-    verifies `max_abs_diff == 0` on 1,000 Chess960 positions.
+Improvements over v1:
+  - Mirrored PSQT skip enabled by default (`336 -> 4` phase buckets in `int16`,
+    exact 1 cp resolution, `+3,360` B in Format B -> projected `bot.py` ~96.6 KB).
+  - 75 epochs @ batch size 4096 (~140k optimizer steps on 7.6M train rows),
+    2-epoch linear warmup -> cosine decay (`3e-3 -> 2e-5`), `AdamW(weight_decay=0.0)`.
+  - Cleaner target calibration: `white_cp` clamped to `[-1500, 1500]` and scaled
+    by `TARGET_CP_SCALE = 0.72` with `0.90 * cp_prob + 0.10 * wdl` so the trained
+    net natively matches Sagax's ~100-cp Pawn / ~900-cp Queen scale at `EVAL_SCALE=400`.
 """
 
 from __future__ import annotations
@@ -46,7 +37,6 @@ if TOOLS_DIR not in sys.path:
 from export_nnue import (  # noqa: E402
     DEFAULT_EVAL_SCALE,
     DEFAULT_FT_MAX_INT,
-    DEFAULT_PSQT_SCALE,
     DEFAULT_QA,
     DEFAULT_QB,
     NUM_ACTIVE_704,
@@ -54,6 +44,7 @@ from export_nnue import (  # noqa: E402
     NUM_OWN_336,
     PAD_704,
     PAD_OWN_336,
+    PSQT_BUCKETS,
     build_raw_to_704_tables,
     export_from_arrays,
 )
@@ -68,6 +59,8 @@ DEFAULT_SEED = 2026
 DEFAULT_VAL_FRAC = 0.05
 DEFAULT_TSV = "/kaggle/working/chess960_40k.tsv"
 DEFAULT_CACHE_DIR = "/kaggle/working/chess960_40k_cache"
+DEFAULT_CP_CLAMP = 1500.0
+DEFAULT_TARGET_CP_SCALE = 0.72
 
 PIECE_CHAR_TO_IDX: dict[str, int] = {
     "P": 0,
@@ -223,7 +216,7 @@ def preprocess_tsv(
     cache_format: str = "mmap",
     store_bitboards: bool = True,
 ) -> Path:
-    """Parse TSV once and save a deterministically split 95/5 binary dataset."""
+    """Parse TSV once and save a globally shuffled 95/5 binary dataset."""
     if not tsv_path.is_file():
         raise FileNotFoundError(f"Source TSV not found: {tsv_path}")
 
@@ -259,6 +252,7 @@ def preprocess_tsv(
         arrays["piece_bb"] = np.concatenate([p[1] for p in non_empty], axis=0)
     del parts, non_empty
 
+    # Global permutation across all games before 95/5 split.
     n = len(arrays["white_cp"])
     rng = np.random.default_rng(seed)
     perm = rng.permutation(n)
@@ -275,6 +269,7 @@ def preprocess_tsv(
         "seed": int(seed),
         "val_frac": float(val_frac),
         "has_bitboards": bool(store_bitboards),
+        "globally_shuffled": True,
     }
 
     if cache_format == "mmap":
@@ -305,7 +300,7 @@ def preprocess_tsv(
 
     elapsed = time.perf_counter() - t0
     print(
-        f"[preprocess] Saved {n:,} positions (train={n_train:,}, val={n_val:,}) "
+        f"[preprocess] Saved {n:,} globally shuffled positions (train={n_train:,}, val={n_val:,}) "
         f"to {cache_path} ({cache_format}) in {elapsed:.2f}s"
     )
     return cache_path
@@ -318,11 +313,11 @@ def preprocess_tsv(
 class PositionBatch:
     """Batch of Chess960 positions passed to `CompactNNUE`."""
 
-    piece_tokens: torch.Tensor  # (B, 32) int16/int64, White-perspective (0..767, 768=PAD)
-    stm: torch.Tensor           # (B,) uint8, 1=White to move, 0=Black to move
-    wk_sq: torch.Tensor         # (B,) uint8, 0..63
-    bk_sq: torch.Tensor         # (B,) uint8, 0..63
-    piece_count: torch.Tensor   # (B,) uint8, 2..32
+    piece_tokens: torch.Tensor
+    stm: torch.Tensor
+    wk_sq: torch.Tensor
+    bk_sq: torch.Tensor
+    piece_count: torch.Tensor
 
 
 class BinarySplitStore:
@@ -443,39 +438,48 @@ class BinarySplitStore:
 
 
 # ---------------------------------------------------------------------------
-# Anchored Chess Logistic Loss (AMP/fp16-safe in fp32)
+# Anchored Chess Logistic Loss (Clamped + Rescaled Targets, AMP-safe)
 # ---------------------------------------------------------------------------
+def compute_target_cp(
+    white_cp: torch.Tensor,
+    cp_clamp: float = DEFAULT_CP_CLAMP,
+    target_cp_scale: float = DEFAULT_TARGET_CP_SCALE,
+) -> torch.Tensor:
+    return torch.clamp(white_cp.float(), -cp_clamp, cp_clamp) * target_cp_scale
+
+
 def anchored_chess_logistic_loss(
     model_cp: torch.Tensor,
     white_cp: torch.Tensor,
     white_wdl: torch.Tensor,
-    wdl_weight: float = 0.25,
+    wdl_weight: float = 0.10,
+    cp_clamp: float = DEFAULT_CP_CLAMP,
+    target_cp_scale: float = DEFAULT_TARGET_CP_SCALE,
 ) -> torch.Tensor:
     """Anchored MSE loss in win-probability space (`SCALE = ln(10)/400`)."""
-    cp_f = model_cp.float()
-    target = (1.0 - wdl_weight) * torch.sigmoid(white_cp.float() * SCALE) + wdl_weight * white_wdl.float()
-    pred = torch.sigmoid(cp_f * SCALE)
+    cp_scaled = compute_target_cp(white_cp, cp_clamp=cp_clamp, target_cp_scale=target_cp_scale)
+    target = (1.0 - wdl_weight) * torch.sigmoid(cp_scaled * SCALE) + wdl_weight * white_wdl.float()
+    pred = torch.sigmoid(model_cp.float() * SCALE)
     return F.mse_loss(pred, target)
 
 
 # ---------------------------------------------------------------------------
-# Production CompactNNUE (704 -> 48)x2 -> 1, 8 Output Buckets, Format B
+# Production CompactNNUE (704 -> 48)x2 -> 1 + Mirrored PSQT (336 -> 4)
 # ---------------------------------------------------------------------------
 def _ste_quantize(x: torch.Tensor, step: float) -> torch.Tensor:
-    """Straight-Through Estimator rounding to `step` quantization grid."""
     q = torch.round(x / step) * step
     return x + (q - x).detach()
 
 
 class CompactNNUE(nn.Module):
-    """Quantized dual-perspective SCReLU NNUE `(704 -> H)x2 -> 1` with 8 output buckets.
+    """Quantized dual-perspective SCReLU NNUE `(704 -> H)x2 -> 1` + mirrored PSQT skip.
 
-    Exact quantized forward matches `NumpyNNUERuntime` (`max_abs_diff == 0`):
-      - `FT_W` clamped to `[-127/QA, 127/QA]` -> Format B `int8`.
-      - `OUT_W` clamped to `[-127/QB, 127/QB]` -> Format B `int8`.
-      - `FT_B` (`int16` scaled by `QA`) & `OUT_B` (`int32` scaled by `QA*QA*QB`)
-        kept as exact plain integer tuples.
-      - Optional `--psqt` 8-bucket mirrored PSQT skip.
+    - `FT_W` (`704 x H`) clamped to `[-127/QA, 127/QA]` -> Format B `int8`.
+    - `OUT_W` (`8 x 2H`) clamped to `[-127/QB, 127/QB]` -> Format B `int8`.
+    - `PSQT` (`336 x 4` phase buckets) stored in `int16` (`1 cp` resolution)
+      packed via Format B (`+3,360` B) and merged at runtime into `FT_BOTH[4][768, 2*H + 4]`.
+    - `FT_B` (`int16` scaled by `QA`) & `OUT_B` (`int32` scaled by `QA*QA*QB`)
+      kept as exact plain integer tuples.
     """
 
     def __init__(
@@ -487,8 +491,8 @@ class CompactNNUE(nn.Module):
         eval_scale: int = DEFAULT_EVAL_SCALE,
         ft_max_int: int = DEFAULT_FT_MAX_INT,
         out_max_int: int = DEFAULT_FT_MAX_INT,
-        use_psqt: bool = False,
-        psqt_scale: int = DEFAULT_PSQT_SCALE,
+        use_psqt: bool = True,
+        psqt_buckets: int = PSQT_BUCKETS,
         quant_aware: bool = True,
     ) -> None:
         super().__init__()
@@ -500,13 +504,12 @@ class CompactNNUE(nn.Module):
         self.ft_max_int = int(ft_max_int)
         self.out_max_int = int(out_max_int)
         self.use_psqt = bool(use_psqt)
-        self.psqt_scale = int(psqt_scale)
+        self.psqt_buckets = int(psqt_buckets) if self.use_psqt else 0
         self.quant_aware = bool(quant_aware)
 
         self.ft_limit = float(self.ft_max_int) / float(self.qa)
         self.ft_bias_limit = 512.0 / float(self.qa)
         self.out_w_limit = float(self.out_max_int) / float(self.qb)
-        self.psqt_limit = 127.0 * float(self.psqt_scale)
 
         map_w, map_b = build_raw_to_704_tables()
         self.register_buffer("map_w704", torch.from_numpy(map_w))
@@ -521,13 +524,13 @@ class CompactNNUE(nn.Module):
         nn.init.normal_(self.out_w.weight, std=0.15 / math.sqrt(2 * self.hidden_size))
 
         if self.use_psqt:
-            self.psqt = nn.EmbeddingBag(NUM_OWN_336 + 1, self.buckets, mode="sum", padding_idx=PAD_OWN_336)
+            self.psqt = nn.EmbeddingBag(NUM_OWN_336 + 1, self.psqt_buckets, mode="sum", padding_idx=PAD_OWN_336)
             with torch.no_grad():
-                self.psqt.weight[:48].fill_(100.0)
-                self.psqt.weight[48:112].fill_(320.0)
-                self.psqt.weight[112:176].fill_(330.0)
-                self.psqt.weight[176:240].fill_(500.0)
-                self.psqt.weight[240:304].fill_(950.0)
+                self.psqt.weight[:48].fill_(80.0)
+                self.psqt.weight[48:112].fill_(300.0)
+                self.psqt.weight[112:176].fill_(320.0)
+                self.psqt.weight[176:240].fill_(470.0)
+                self.psqt.weight[240:304].fill_(900.0)
                 self.psqt.weight[304:336].zero_()
                 self.psqt.weight[PAD_OWN_336].zero_()
         else:
@@ -557,6 +560,10 @@ class CompactNNUE(nn.Module):
     def _piece_count_buckets(self, piece_count: torch.Tensor) -> torch.Tensor:
         return torch.clamp((piece_count.long() - 2) >> 2, 0, self.buckets - 1)
 
+    def _psqt_buckets(self, piece_count: torch.Tensor) -> torch.Tensor:
+        div = (MAX_PIECES + self.psqt_buckets - 1) // self.psqt_buckets
+        return torch.clamp((piece_count.long() - 2) // div, 0, self.psqt_buckets - 1)
+
     def forward(self, batch: PositionBatch) -> torch.Tensor:
         stm_idx, nstm_idx = self._to_704_indices(
             batch.piece_tokens, batch.stm, batch.wk_sq, batch.bk_sq
@@ -574,7 +581,6 @@ class CompactNNUE(nn.Module):
 
         cs = torch.clamp(acc_s, 0.0, 1.0)
         cn = torch.clamp(acc_n, 0.0, 1.0)
-        # Perform final linear head in fp32 for AMP/fp16 safety (no underflow on 1/(QA^2*QB)).
         act = torch.cat([cs * cs, cn * cn], dim=1).float()
         if self.quant_aware:
             w2_b = _ste_quantize(self.out_w.weight.float(), 1.0 / self.qb)[buckets]
@@ -589,13 +595,14 @@ class CompactNNUE(nn.Module):
             own_s = torch.clamp(stm_idx, max=PAD_OWN_336)
             own_n = torch.clamp(nstm_idx, max=PAD_OWN_336)
             ps_w = (
-                _ste_quantize(self.psqt.weight.float(), float(self.psqt_scale))
+                _ste_quantize(self.psqt.weight.float(), 1.0)
                 if self.quant_aware
                 else self.psqt.weight.float()
             )
             ps_s = F.embedding_bag(own_s, ps_w, mode="sum", padding_idx=PAD_OWN_336)
             ps_n = F.embedding_bag(own_n, ps_w, mode="sum", padding_idx=PAD_OWN_336)
-            ps_diff = (ps_s - ps_n).gather(1, buckets.unsqueeze(1)).squeeze(1)
+            pb = self._psqt_buckets(batch.piece_count)
+            ps_diff = (ps_s - ps_n).gather(1, pb.unsqueeze(1)).squeeze(1)
             stm_cp = stm_cp + ps_diff
 
         return torch.where(batch.stm > 0, stm_cp, -stm_cp)
@@ -647,20 +654,17 @@ class CompactNNUE(nn.Module):
         stm_cp = torch.div(total * self.eval_scale, denom, rounding_mode="floor")
 
         if self.psqt is not None:
-            ps_q = torch.clamp(
-                torch.round(self.psqt.weight[:NUM_OWN_336].float() / float(self.psqt_scale)),
-                -127,
-                127,
-            ).to(torch.int64)
+            ps_q = torch.clamp(torch.round(self.psqt.weight[:NUM_OWN_336].float()), -32767, 32767).to(torch.int64)
             ps_pad = torch.cat(
-                [ps_q, torch.zeros((1, self.buckets), dtype=torch.int64, device=dev)],
+                [ps_q, torch.zeros((1, self.psqt_buckets), dtype=torch.int64, device=dev)],
                 dim=0,
             )
             own_s = torch.clamp(stm_idx, max=PAD_OWN_336)
             own_n = torch.clamp(nstm_idx, max=PAD_OWN_336)
-            ps_s = ps_pad[own_s].sum(dim=1).gather(1, bkt.unsqueeze(1)).squeeze(1)
-            ps_n = ps_pad[own_n].sum(dim=1).gather(1, bkt.unsqueeze(1)).squeeze(1)
-            stm_cp = stm_cp + (ps_s - ps_n) * self.psqt_scale
+            pb = self._psqt_buckets(piece_count)
+            ps_s = ps_pad[own_s].sum(dim=1).gather(1, pb.unsqueeze(1)).squeeze(1)
+            ps_n = ps_pad[own_n].sum(dim=1).gather(1, pb.unsqueeze(1)).squeeze(1)
+            stm_cp = stm_cp + (ps_s - ps_n)
 
         return torch.where(stm > 0, stm_cp, -stm_cp)
 
@@ -671,7 +675,7 @@ class CompactNNUE(nn.Module):
         self.ft_bias.clamp_(-self.ft_bias_limit, self.ft_bias_limit)
         self.out_w.weight.clamp_(-self.out_w_limit, self.out_w_limit)
         if self.psqt is not None:
-            self.psqt.weight[:NUM_OWN_336].clamp_(-self.psqt_limit, self.psqt_limit)
+            self.psqt.weight[:NUM_OWN_336].clamp_(-32767.0, 32767.0)
             self.psqt.weight[PAD_OWN_336].zero_()
 
     def export_weights(self, out_path: Path, parity_positions: int = 1000) -> None:
@@ -687,7 +691,6 @@ class CompactNNUE(nn.Module):
             ft_max_int=self.ft_max_int,
             out_max_int=self.out_max_int,
             psqt_f=self.psqt.weight.detach().cpu().numpy() if self.psqt is not None else None,
-            psqt_scale=self.psqt_scale,
             parity_positions=parity_positions,
             torch_model=self,
         )
@@ -703,7 +706,7 @@ def build_model(args: argparse.Namespace) -> CompactNNUE:
         ft_max_int=args.ft_max_int,
         out_max_int=args.out_max_int,
         use_psqt=args.psqt,
-        psqt_scale=args.psqt_scale,
+        psqt_buckets=args.psqt_buckets,
         quant_aware=not args.no_quant_aware,
     )
 
@@ -715,7 +718,9 @@ def build_model(args: argparse.Namespace) -> CompactNNUE:
 def evaluate_validation(
     model: CompactNNUE,
     store: BinarySplitStore,
-    wdl_weight: float = 0.25,
+    wdl_weight: float = 0.10,
+    cp_clamp: float = DEFAULT_CP_CLAMP,
+    target_cp_scale: float = DEFAULT_TARGET_CP_SCALE,
     eval_format_a: bool = False,
 ) -> dict[str, float]:
     model.eval()
@@ -735,16 +740,17 @@ def evaluate_validation(
             batch.piece_tokens, batch.stm, batch.wk_sq, batch.bk_sq, batch.piece_count
         ).float()
 
-        target_wp = (1.0 - wdl_weight) * torch.sigmoid(white_cp.float() * SCALE) + wdl_weight * white_wdl.float()
+        cp_scaled = compute_target_cp(white_cp, cp_clamp=cp_clamp, target_cp_scale=target_cp_scale)
+        target_wp = (1.0 - wdl_weight) * torch.sigmoid(cp_scaled * SCALE) + wdl_weight * white_wdl.float()
         pred_wp = torch.sigmoid(pred_cp * SCALE)
         q_wp = torch.sigmoid(q_cp * SCALE)
 
         mse_sum += float(((pred_wp - target_wp) ** 2).sum())
         q_mse_sum += float(((q_wp - target_wp) ** 2).sum())
         qf_mae_sum += float((q_cp - pred_cp).abs().sum())
-        cp_sq_sum += float(((pred_cp - white_cp.float()) ** 2).sum())
+        cp_sq_sum += float(((pred_cp - cp_scaled) ** 2).sum())
         mod_sq_sum += float((pred_cp * pred_cp).sum())
-        tgt_sq_sum += float((white_cp.float() * white_cp.float()).sum())
+        tgt_sq_sum += float((cp_scaled * cp_scaled).sum())
 
         if eval_format_a:
             fa_cp = model.forward_quantized_int(
@@ -808,8 +814,9 @@ def train_and_validate(args: argparse.Namespace) -> None:
     model = build_model(args).to(device)
     print(
         f"[train] Device={device} (AMP={use_amp}) | CompactNNUE(704 -> {model.hidden_size}x2 -> 1, "
-        f"buckets={model.buckets}, psqt={model.use_psqt}, QA={model.qa}, QB={model.qb}, "
-        f"FT/OUT=+-{model.ft_max_int}) | Params={sum(p.numel() for p in model.parameters()):,}"
+        f"buckets={model.buckets}, psqt={model.use_psqt}[{model.psqt_buckets}], QA={model.qa}, QB={model.qb}, "
+        f"cp_clamp={args.cp_clamp}, cp_scale={args.target_cp_scale}, wdl_w={args.wdl_weight}) "
+        f"| Params={sum(p.numel() for p in model.parameters()):,}"
     )
 
     store = BinarySplitStore(
@@ -820,30 +827,45 @@ def train_and_validate(args: argparse.Namespace) -> None:
 
     optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=args.weight_decay)
     steps_per_epoch = max(1, (store.n_train + args.batch_size - 1) // args.batch_size)
-    scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(
-        optimizer,
-        T_max=max(1, args.epochs * steps_per_epoch),
-        eta_min=args.eta_min,
-    )
+    warmup_steps = int(args.warmup_epochs * steps_per_epoch)
+    total_steps = max(1, args.epochs * steps_per_epoch)
+    min_ratio = args.eta_min / max(1e-12, args.lr)
+
+    def lr_lambda(step: int) -> float:
+        if warmup_steps > 0 and step < warmup_steps:
+            return max(0.01, float(step + 1) / float(warmup_steps))
+        progress = float(step - warmup_steps) / float(max(1, total_steps - warmup_steps))
+        cosine = 0.5 * (1.0 + math.cos(math.pi * min(1.0, progress)))
+        return min_ratio + (1.0 - min_ratio) * cosine
+
+    scheduler = torch.optim.lr_scheduler.LambdaLR(optimizer, lr_lambda=lr_lambda)
     scaler = torch.amp.GradScaler("cuda", enabled=use_amp)
 
     log_path = Path(args.log_out)
     log_path.parent.mkdir(parents=True, exist_ok=True)
     log_lines: list[str] = [
-        f"# CompactNNUE H={model.hidden_size} buckets={model.buckets} psqt={model.use_psqt} "
-        f"QA={model.qa} QB={model.qb} EVAL_SCALE={model.eval_scale} seed={args.seed} "
-        f"lr={args.lr}->{args.eta_min} batch={args.batch_size} wd={args.weight_decay} amp={use_amp}",
-        "epoch\ttrain_mse\tval_mse\tquant_val_mse\tquant_vs_float_mae_cp\telapsed_s",
+        f"# CompactNNUE v2 H={model.hidden_size} buckets={model.buckets} psqt={model.use_psqt} "
+        f"psqt_buckets={model.psqt_buckets} QA={model.qa} QB={model.qb} EVAL_SCALE={model.eval_scale} "
+        f"seed={args.seed} lr={args.lr}->{args.eta_min} warmup={args.warmup_epochs}ep "
+        f"batch={args.batch_size} epochs={args.epochs} wd={args.weight_decay} "
+        f"cp_clamp={args.cp_clamp} target_cp_scale={args.target_cp_scale} wdl_w={args.wdl_weight}",
+        "epoch\ttrain_mse\tval_mse\tquant_val_mse\tquant_vs_float_mae_cp\tscale_ratio\telapsed_s",
     ]
 
     best_val_mse = float("inf")
     ckpt_path = Path(args.ckpt_out)
     ckpt_path.parent.mkdir(parents=True, exist_ok=True)
 
-    init_m = evaluate_validation(model, store, wdl_weight=args.wdl_weight)
+    init_m = evaluate_validation(
+        model,
+        store,
+        wdl_weight=args.wdl_weight,
+        cp_clamp=args.cp_clamp,
+        target_cp_scale=args.target_cp_scale,
+    )
     print(
         f"[val  0] val_MSE={init_m['val_mse']:.6f} | q_val_MSE={init_m['quant_val_mse']:.6f} "
-        f"| q_MAE={init_m['quant_float_mae_cp']:.2f}cp | cp_RMSE={init_m['val_cp_rmse']:.1f}"
+        f"| q_MAE={init_m['quant_float_mae_cp']:.2f}cp | cp_RMSE={init_m['val_cp_rmse']:.1f} | scale={init_m['scale_ratio']:.3f}"
     )
 
     model_cfg = {
@@ -855,7 +877,7 @@ def train_and_validate(args: argparse.Namespace) -> None:
         "ft_max_int": model.ft_max_int,
         "out_max_int": model.out_max_int,
         "use_psqt": model.use_psqt,
-        "psqt_scale": model.psqt_scale,
+        "psqt_buckets": model.psqt_buckets,
     }
 
     for epoch in range(1, args.epochs + 1):
@@ -869,7 +891,12 @@ def train_and_validate(args: argparse.Namespace) -> None:
             with torch.amp.autocast("cuda", dtype=torch.float16, enabled=use_amp):
                 model_cp = model(batch)
                 loss = anchored_chess_logistic_loss(
-                    model_cp, white_cp, white_wdl, wdl_weight=args.wdl_weight
+                    model_cp,
+                    white_cp,
+                    white_wdl,
+                    wdl_weight=args.wdl_weight,
+                    cp_clamp=args.cp_clamp,
+                    target_cp_scale=args.target_cp_scale,
                 )
             prev_scale = scaler.get_scale()
             scaler.scale(loss).backward()
@@ -884,7 +911,13 @@ def train_and_validate(args: argparse.Namespace) -> None:
 
         ep_time = time.perf_counter() - ep_t0
         train_mse = train_loss_sum / max(1, n_batches)
-        m = evaluate_validation(model, store, wdl_weight=args.wdl_weight)
+        m = evaluate_validation(
+            model,
+            store,
+            wdl_weight=args.wdl_weight,
+            cp_clamp=args.cp_clamp,
+            target_cp_scale=args.target_cp_scale,
+        )
 
         improved = ""
         if m["val_mse"] < best_val_mse:
@@ -897,7 +930,7 @@ def train_and_validate(args: argparse.Namespace) -> None:
 
         log_lines.append(
             f"{epoch}\t{train_mse:.8f}\t{m['val_mse']:.8f}\t{m['quant_val_mse']:.8f}\t"
-            f"{m['quant_float_mae_cp']:.4f}\t{ep_time:.2f}"
+            f"{m['quant_float_mae_cp']:.4f}\t{m['scale_ratio']:.4f}\t{ep_time:.2f}"
         )
         log_path.write_text("\n".join(log_lines) + "\n", encoding="utf-8")
 
@@ -910,7 +943,14 @@ def train_and_validate(args: argparse.Namespace) -> None:
 
     best = torch.load(ckpt_path, map_location=device, weights_only=False)
     model.load_state_dict(best["model"])
-    final_m = evaluate_validation(model, store, wdl_weight=args.wdl_weight, eval_format_a=True)
+    final_m = evaluate_validation(
+        model,
+        store,
+        wdl_weight=args.wdl_weight,
+        cp_clamp=args.cp_clamp,
+        target_cp_scale=args.target_cp_scale,
+        eval_format_a=True,
+    )
     print(
         f"[best ep {best['epoch']}] Format B ([-127,127], QA={model.qa}): "
         f"q_val_MSE={final_m['quant_val_mse']:.6f} (q_MAE={final_m['quant_float_mae_cp']:.2f}cp) | "
@@ -929,7 +969,7 @@ def train_and_validate(args: argparse.Namespace) -> None:
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     ap = argparse.ArgumentParser(
-        description="Kaggle T4 GPU CompactNNUE Trainer (H=48, Format B) & Exporter for Sagax."
+        description="Kaggle T4 GPU CompactNNUE v2 Trainer (H=48 + PSQT, Format B) & Exporter."
     )
     ap.add_argument("--tsv", type=str, default=DEFAULT_TSV)
     ap.add_argument("--cache-path", type=str, default=DEFAULT_CACHE_DIR)
@@ -951,20 +991,24 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     ap.add_argument("--eval-scale", type=int, default=DEFAULT_EVAL_SCALE)
     ap.add_argument("--ft-max-int", type=int, default=DEFAULT_FT_MAX_INT)
     ap.add_argument("--out-max-int", type=int, default=DEFAULT_FT_MAX_INT)
-    ap.add_argument("--psqt", action="store_true", help="Optional 8-bucket mirrored PSQT skip (+~4.4 KB)")
-    ap.add_argument("--psqt-scale", type=int, default=DEFAULT_PSQT_SCALE)
+    ap.add_argument("--psqt", dest="psqt", action="store_true", default=True, help="Enable mirrored PSQT skip (default)")
+    ap.add_argument("--no-psqt", dest="psqt", action="store_false", help="Disable mirrored PSQT skip")
+    ap.add_argument("--psqt-buckets", type=int, default=PSQT_BUCKETS)
     ap.add_argument("--no-quant-aware", action="store_true")
 
-    ap.add_argument("--epochs", type=int, default=30)
-    ap.add_argument("--batch-size", type=int, default=8192)
-    ap.add_argument("--lr", type=float, default=1.5e-3)
-    ap.add_argument("--eta-min", type=float, default=1e-5)
+    ap.add_argument("--epochs", type=int, default=75)
+    ap.add_argument("--warmup-epochs", type=float, default=2.0)
+    ap.add_argument("--batch-size", type=int, default=4096)
+    ap.add_argument("--lr", type=float, default=3e-3)
+    ap.add_argument("--eta-min", type=float, default=2e-5)
     ap.add_argument("--weight-decay", type=float, default=0.0)
-    ap.add_argument("--wdl-weight", type=float, default=0.25)
+    ap.add_argument("--wdl-weight", type=float, default=0.10)
+    ap.add_argument("--cp-clamp", type=float, default=DEFAULT_CP_CLAMP)
+    ap.add_argument("--target-cp-scale", type=float, default=DEFAULT_TARGET_CP_SCALE)
 
-    ap.add_argument("--log-out", type=str, default="artifacts/train_log.txt")
-    ap.add_argument("--ckpt-out", type=str, default="artifacts/sagax_nnue_h48_best.pt")
-    ap.add_argument("--out", type=str, default="artifacts/nnue_weights.py")
+    ap.add_argument("--log-out", type=str, default="artifacts/train_log_v2.txt")
+    ap.add_argument("--ckpt-out", type=str, default="artifacts/sagax_nnue_v2_best.pt")
+    ap.add_argument("--out", type=str, default="artifacts/nnue_weights_v2.py")
     ap.add_argument("--parity-positions", type=int, default=1000)
 
     args, _ = ap.parse_known_args(argv)
