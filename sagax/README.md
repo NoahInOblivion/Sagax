@@ -1,27 +1,45 @@
-# Team Sagax — Chessbot League 2026 Bot
+# Sagax Chess960 Bot — Pure HCE Draft 15
 
-## Approach Overview (`bot.py`)
+Sagax is a single-file Python chess engine for the IIT Bombay Quant Club Chessbot League. The submitted `bot.py` uses `python-chess` for legal moves and game rules, and a readable, handcrafted evaluation. It contains no neural network, learned runtime weights, encoded weight blobs, or external evaluation files. The v4 NNUE teacher is an offline research tool only; it is not loaded by the submitted bot.
 
-`Sagax` (Draft 14) is an original pure-Python Chess960 engine built strictly on `python-chess` move generation and game-rule APIs (`legal_moves`, `push`, `pop`, `outcome`, `is_repetition`, `is_fifty_moves`), with zero hard-coded chess rules.
+## Engine architecture
 
-### 1. Search Architecture
-- **Iterative Deepening, GC-Pause Guard & Time Management**: Configures `gc.set_threshold(50000, 10, 10)` at import time to eliminate mid-move stop-the-world GC pauses (`52 MB` RSS in `validate.py`), and uses `time.perf_counter()` with `usable = max(0.015, min(time_limit * 0.86 - 0.025, time_limit - 0.095) - replay_overhead)` (`replay_overhead = min(0.065, 0.00022 * n_stack + max(0, n_stack - 100) * 0.00043)`), `0.80` base soft / `0.90` unstable-PV soft / `0.65` locked-recapture early-stop budgets, pre-push root and aspiration deadline guards, mate-score early exit, and 16-node clock polling (`(self.nodes & 15) == 0`) for **0 timeouts** (`validate.py` max think `0.156s`, 48-game `0.50s` gauntlet `avg=0.357s / max=0.407s`, 40-game `0.50s` vs `stockfish2100` `avg=0.349s / max=0.407s`, 20-game `1.00s` vs `stockfish2800` `avg=0.708s / max=0.837s`).
-- **Aspiration Windows**: From depth 4 onward, searches narrow windows (`delta = 32`) around the previous depth's score, shrinking the opposite bound midpoint on fail-low without clobbering the completed-depth fallback move and promoting fail-high moves to the front of root ordering.
-- **Principal Variation Search (PVS / NegaScout)**: Searches the expected best move with a full window and remaining moves with null windows, re-searching only on unexpected alpha improvements.
-- **Persistent Transposition Table, Eval Cache & Correction History**: Fixed-size 262,144-slot hash table (generation aging, mate-distance normalization, `depth=0` QS probing/storing, and fail-low hash-move preservation), 65,536-slot static evaluation cache, and a 16,384-slot/side pawn-hash evaluation correction table (`_corr_hist`, damped EMA clamped to ±256 cp).
-- **True Lazy Staged Move Generation**: Five-stage ordering eliminating upfront `list(board.legal_moves)` generation on interior cutoffs, with a direct `in_check` legal-evasion fast path: Stage 1 TT move -> Stage 2 `[2][6][64]` capture-history + MVV-LVA `SEE >= 0` captures & Q/N promos -> Stage 3 direct killer & countermove probing -> Stage 4 butterfly + `[2][64][64]` continuation-history sorted remaining quiets (`to_mask=~opp_occ` bitboard filter, pre-legal LMP / Futility / History Pruning mask checks) -> Stage 5 deferred losing captures.
-- **Selective Pruning & Quiescence Search**:
-  - Quiescence search with TT probing/caching (`qs_ply <= 2`), stand-pat, pseudo-legal delta and SEE filtering prior to `is_legal` checks, and `to_mask`-filtered 1st-ply safe quiet checks to catch horizon forks and mates.
-  - Capped check, pawn-to-7th-rank, and `SEE >= 0` same-square recapture extensions (`exts < 6`), Internal Iterative Reductions (IIR), TT-bound-refined static evaluation for `improving`-aware Reverse Futility Pruning (`(75 if improving else 55) * depth` up to depth 5), Razoring, Null Move Pruning (guarded against zugzwang via non-pawn material checks), Late Move Pruning (LMP), Futility Pruning (`95 * depth` up to depth 3), History Pruning (`hist < -2500 * depth` up to depth 3), PVS SEE pruning (losing captures `see + (caphist >> 6) < -90 * depth` up to depth 6; non-checking quiets `_see < -35 * depth^2` up to depth 4), and history-adjusted LMR.
-- **200-Ply & Draw Contempt**: Adjusts draw scores based on root static balance to avoid repetitions when ahead and seek draws when behind.
+### Search
 
-### 2. Self-Trained Chess960 SCReLU + PSQT NNUE Evaluation (Draft 14 — v4 Weights)
-- **Dataset & Anchored Loss**: Trained on Kaggle T4 GPU (`tools/train_eval_kaggle.py`) across **16,000,000 globally shuffled quiet DFRC Chess960 positions** (`15,200,000` train / `800,000` validation, deterministic seed `2026`) for 75 epochs at batch size `4096` (`cp_clamp=1500.0`, `target_cp_scale=0.72`, `wdl_weight=0.10`, `endgame_weight=1.0`, `qat=0`, `AdamW(weight_decay=0.0)` with 2-epoch warmup + cosine LR decay). Achieved `best_ep_68` with `val_MSE=0.028362`, Format-B quantized `fmtB_q_val_mse=0.028670` (`eg_q_val_mse=0.013464`, `fmtB_q_mae=10.54 cp`), calibrated natively at `EVAL_SCALE = 400` (`846.5 cp` std across 2,000 Chess960 positions) to align cleanly with Sagax's `SEE_VALUES` and pruning margins, plus a lightweight color-symmetric endgame mop-up (`phase <= 6`, `|score| >= 300`). Outperformed `v2` (`draft12.1`) by **+58 Elo** (`28.0/48` head-to-head @ `0.50s`) and **+53 Elo** against `stockfish2100` (`19.0/40` vs `16.0/40` @ `0.50s`).
-- **Compact `(704 -> 48)x2 -> 1` Dual-Perspective Architecture + PSQT Skip**:
-  - **704 Canonical Features per Perspective**: Mirrors squares horizontally (`sq ^ 7`) whenever that side's king sits on files E–H (`(king_sq & 7) >= 4`), dropping 32 impossible rank-1/8 pawn features and 32 mirrored own-king E–H features.
-  - **Clamped SCReLU & Piece-Count Buckets**: `clamp(acc, 0, QA)^2` activations (`QA = 64`, `QB = 64`, `EVAL_SCALE = 400`) feeding **8 piece-count output buckets** (`min(7, max(0, (piece_count - 2) >> 2))`), paired with a **4-bucket mirrored `int16` PSQT skip** (`bkt >> 1`).
-- **Zero-Module Format-B Packing & Lazy `FT_BOTH` Runtime**:
-  - `FT_W` (`704 x 48` `int8 [-127, 127]`), `OUT_W` (`8 x 96` `int8 [-127, 127]`), and `PSQT` (`336 x 4` `<i2`) are serialized in printable base-91 ASCII (4 bytes → 5 chars, decoded via plain `numpy.frombuffer` with zero compression/encoder imports), paired with exact plain integer bias tuples (`FT_B`, `OUT_B`). Total `sagax/bot.py` size is `99,028` bytes (under the `102,400` B limit).
-  - At import time (`~0.13s–0.14s`), weights expand into `FT_BOTH[4][768, 100]` (`np.int32`: 96 SCReLU + 4 PSQT columns) for all four `(w_flip, b_flip)` king-side mirroring states.
-  - During search, `_Searcher` maintains a preallocated `(MAX_PLY, 100)` `np.int32` accumulator stack updated lazily only on `_eval_cached` misses, handling null moves with zero-delta reuse and triggering full board refresh on Chess960 castling, en passant, promotions, and king file-D/E mirror boundary crossings (`11,137` depth-5 nodes, `31,037` nps).
-- **Variant-Safe Fallback**: Non-standard `chess.Board` subclasses automatically switch to `_evaluate_variant(board)` (`outcome()` + piece-value evaluation) and disable standard-chess pruning assumptions.
+- Iterative deepening with aspiration windows from depth 4 and principal variation search.
+- A 262,144-slot transposition table, a 65,536-slot static evaluation cache, and a 16,384-slot pawn-king cache.
+- Lazy staged move ordering: transposition move, favorable captures and promotions, killers/countermoves, history-ordered quiet moves, then losing captures.
+- Quiescence search with stand-pat, SEE and delta pruning, transposition-table probing, and safe quiet checks at the first ply.
+- Check, recapture, and seventh-rank pawn extensions; IIR, reverse futility, razoring, null-move pruning, late-move pruning, futility pruning, history pruning, SEE pruning, and history-adjusted late-move reductions.
+- Pawn-hash correction history helps adjust static evaluation during search. Chess960 and non-standard rule variants use a generic legal-move fallback where standard-chess assumptions do not apply.
+
+### Handcrafted evaluation
+
+`_evaluate_standard` combines tapered middlegame/endgame material and piece-square tables with pawn structure, passed pawns, bishop pair, mobility, rook files and ranks, knight outposts, king shelter and storm, king-zone attacks, piece threats, and endgame king activity. A pawn-king hash caches pawn structure and king-safety terms. Opposite-colored bishop scaling, endgame mop-up, and the Rule of the Square are separate endgame adjustments.
+
+Color orientation is symmetric: the evaluator returns the same side-to-move score for a position and its color mirror. The integer taper uses truncation toward zero so negative scores round symmetrically.
+
+### Time and memory
+
+The bot uses a fixed-margin clock budget that accounts for the arena replaying a long move history. It polls the hard deadline every 16 nodes and guards root moves and aspiration retries before starting more work. On the current Draft 15 source, the full validator measured 39 MB peak RSS and a maximum think time of 0.148 seconds at 0.25 seconds per move. A 180-ply `BotProcess` sample returned in 0.088, 0.356, and 0.616 seconds at 0.25, 0.50, and 1.00 seconds respectively.
+
+## Offline Texel distillation experiment
+
+`tools/texel_tune_hce.py` builds and fits a linear HCE feature model against the locally trained Chess960 v4 NNUE teacher. The experiment uses quiet positions from Chess960 rollouts, extracts 46 scalar positional features plus symmetric PST features, splits training and validation by game, and optimizes tapered MG/EG integer parameters against sigmoid-scaled teacher scores. Its exporter writes ordinary Python integer constants and PST tuples; the teacher and NumPy are not runtime dependencies of `bot.py`.
+
+The existing corpus contains 258,168 positions from 7,927 games. The saved fit reduced validation sigmoid MSE from 0.0162597 to 0.0097862. However, the first production integration lost its required 48-game paired strength gate against Draft 15 (4/48 points, estimated −417 Elo), so that evaluator was rejected and is not part of the submitted `bot.py`. The fit MSE alone did not predict playing strength. The local Stockfish calibration probe is still outstanding because the installed Stockfish 19 executable stalled on its first python-chess `analyse()` call.
+
+## Current draft status
+
+The submission source remains the tagged Draft 15 pure-HCE base, with a one-centipawn mirror-rounding correction. Draft 15.1 did not pass its strength gate, and Draft 16 search gates have not been accepted or merged. Existing tags are preserved.
+
+## Validation
+
+From the repository root:
+
+```bash
+.venv/bin/python starter-kit/validate.py sagax
+.venv/bin/python starter-kit/make_submission.py sagax --quick
+```
+
+The validator checks the file size, imports, arena edge cases, all eight rule variants, memory, and move timing.

@@ -67,6 +67,11 @@ MG_VAL = (0, 70, 291, 334, 413, 883, 0)
 EG_VAL = (0, 56, 223, 208, 374, 647, 0)
 MAX_PHASE = 24
 
+
+def _trunc_div(value: int, divisor: int) -> int:
+    """Integer division rounded toward zero, preserving color-mirror symmetry."""
+    return value // divisor if value >= 0 else -((-value) // divisor)
+
 BISHOP_PAIR_MG = 25
 BISHOP_PAIR_EG = 45
 
@@ -634,7 +639,7 @@ def _evaluate_standard(
                     k_diff = cheby_bk[sq] - cheby_wk[sq]
                     pk_mg += k_diff
                     pk_eg += k_diff * 4
-                pk_eg += (r * 15 * cheby_bk[sq]) // 6 - (r * 11 * cheby_wk[sq]) // 6
+                pk_eg += _trunc_div(r * 15 * cheby_bk[sq], 6) - _trunc_div(r * 11 * cheby_wk[sq], 6)
             if not (_ADJ_FILE_MASKS[f] & w_pawns):
                 pk_mg -= 7
             if (_FILE_MASKS[f] & w_pawns) ^ lsb:
@@ -661,7 +666,7 @@ def _evaluate_standard(
                     k_diff = cheby_wk[sq] - cheby_bk[sq]
                     pk_mg -= k_diff
                     pk_eg -= k_diff * 4
-                pk_eg -= (r * 15 * cheby_wk[sq]) // 6 - (r * 11 * cheby_bk[sq]) // 6
+                pk_eg -= _trunc_div(r * 15 * cheby_wk[sq], 6) - _trunc_div(r * 11 * cheby_bk[sq], 6)
             if not (_ADJ_FILE_MASKS[f] & b_pawns):
                 pk_mg += 7
             if (_FILE_MASKS[f] & b_pawns) ^ lsb:
@@ -1104,7 +1109,7 @@ def _evaluate_standard(
     # Endgame scaling: opposite-colored bishops are drawish; otherwise apply mop-up (>= 300 cp)
     if phase == 2 and wb_cnt == 1 and bb_cnt == 1:
         if bool(wb_all & _BB_LIGHT_SQ) != bool(bb_all & _BB_LIGHT_SQ):
-            eg = (eg * 58) // 100
+            eg = _trunc_div(eg * 58, 100)
     elif phase <= 6:
         if eg >= 300:
             eg += _CENTER_DIST[bk_sq] * 14 + (14 - _SQ_DIST[wk_sq][bk_sq]) * 7
@@ -1121,7 +1126,7 @@ def _evaluate_standard(
 
     if phase > MAX_PHASE:
         phase = MAX_PHASE
-    score = (mg * phase + eg * (MAX_PHASE - phase)) // MAX_PHASE
+    score = _trunc_div(mg * phase + eg * (MAX_PHASE - phase), MAX_PHASE)
     return score if board.turn == chess.WHITE else -score
 
 
