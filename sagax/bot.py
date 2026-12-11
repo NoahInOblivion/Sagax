@@ -639,7 +639,7 @@ def _evaluate_standard(
                     k_diff = cheby_bk[sq] - cheby_wk[sq]
                     pk_mg += k_diff
                     pk_eg += k_diff * 4
-                pk_eg += _trunc_div(r * 15 * cheby_bk[sq], 6) - _trunc_div(r * 11 * cheby_wk[sq], 6)
+                pk_eg += (r * 15 * cheby_bk[sq]) // 6 - (r * 11 * cheby_wk[sq]) // 6
             if not (_ADJ_FILE_MASKS[f] & w_pawns):
                 pk_mg -= 7
             if (_FILE_MASKS[f] & w_pawns) ^ lsb:
@@ -666,7 +666,7 @@ def _evaluate_standard(
                     k_diff = cheby_wk[sq] - cheby_bk[sq]
                     pk_mg -= k_diff
                     pk_eg -= k_diff * 4
-                pk_eg -= _trunc_div(r * 15 * cheby_wk[sq], 6) - _trunc_div(r * 11 * cheby_bk[sq], 6)
+                pk_eg -= (r * 15 * cheby_wk[sq]) // 6 - (r * 11 * cheby_bk[sq]) // 6
             if not (_ADJ_FILE_MASKS[f] & b_pawns):
                 pk_mg += 7
             if (_FILE_MASKS[f] & b_pawns) ^ lsb:
@@ -1126,7 +1126,8 @@ def _evaluate_standard(
 
     if phase > MAX_PHASE:
         phase = MAX_PHASE
-    score = _trunc_div(mg * phase + eg * (MAX_PHASE - phase), MAX_PHASE)
+    score_numerator = mg * phase + eg * (MAX_PHASE - phase)
+    score = score_numerator // MAX_PHASE if score_numerator >= 0 else -((-score_numerator) // MAX_PHASE)
     return score if board.turn == chess.WHITE else -score
 
 
@@ -1159,6 +1160,7 @@ class _Searcher:
         self.hard_deadline = hard_deadline
         self.is_standard = is_standard
         self.nodes = 0
+        self.clock_mask = 63
         self.eval_fn = _evaluate_standard if is_standard else _evaluate_variant
 
         self.killers = [[None, None] for _ in range(MAX_PLY)]
@@ -1192,10 +1194,13 @@ class _Searcher:
 
     def _check_time(self) -> None:
         self.nodes += 1
+        if self.nodes & self.clock_mask:
+            return
         now = time.perf_counter()
-        # Poll more often in the last 30ms to limit hard-deadline overshoot.
-        mask = 3 if (self.hard_deadline - now) < 0.030 else 15
-        if (self.nodes & mask) == 0 and now >= self.hard_deadline:
+        # Match Draft 9.5's 64-node polling, tightening to 4 near the deadline.
+        if self.clock_mask == 63 and self.hard_deadline - now < 0.030:
+            self.clock_mask = 3
+        if now >= self.hard_deadline:
             raise _SearchTimeout
 
     def _has_non_pawn_material(self, color: bool) -> bool:
@@ -1946,13 +1951,13 @@ def get_move(board: chess.Board, time_limit: float) -> chess.Move:
     last_to = board.move_stack[-1].to_square if board.move_stack else -1
     n_stack = len(board.move_stack)
     # Fixed-margin HCE clock. Wall ≈ worker replay + get_move; subtract estimated
-    # replay and keep a hard usable cap so validate max stays <= 0.205s @0.25s.
+    # replay and keep hard caps below the validator's 0.85 * TIME warning line.
     if time_limit <= 0.30:
-        reserve, usable_cap = 0.068, 0.155
-        soft_frac, ext_frac = 0.74, 0.86
+        reserve, usable_cap = 0.047, 0.202
+        soft_frac, ext_frac = 0.84, 0.92
     elif time_limit <= 0.60:
-        reserve, usable_cap = 0.080, 0.400
-        soft_frac, ext_frac = 0.78, 0.88
+        reserve, usable_cap = 0.060, 0.420
+        soft_frac, ext_frac = 0.84, 0.92
     else:
         reserve, usable_cap = 0.130, 0.840
         soft_frac, ext_frac = 0.80, 0.90
