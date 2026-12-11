@@ -331,6 +331,7 @@ _pk_eg = [0] * PK_SIZE
 _pk_wp = [0] * PK_SIZE
 _pk_bp = [0] * PK_SIZE
 _corr_hist = [[0] * 16384, [0] * 16384]
+_nonpawn_corr_hist = [[0] * 4096, [0] * 4096]
 
 
 def _update_corr(turn_idx: int, corr_idx: int, depth: int, diff: int) -> None:
@@ -339,6 +340,25 @@ def _update_corr(turn_idx: int, corr_idx: int, depth: int, diff: int) -> None:
     old = _corr_hist[turn_idx][corr_idx]
     val = (old * (256 - w) + target * w) // 256
     _corr_hist[turn_idx][corr_idx] = max(-65536, min(65536, val))
+
+
+def _nonpawn_corr_idx(board: chess.Board) -> int:
+    """Hash both sides' non-pawn piece bitboards into the correction table."""
+    w_occ = board.occupied_co[chess.WHITE]
+    b_occ = board.occupied_co[chess.BLACK]
+    w_key = hash((board.knights & w_occ, board.bishops & w_occ,
+                  board.rooks & w_occ, board.queens & w_occ))
+    b_key = hash((board.knights & b_occ, board.bishops & b_occ,
+                  board.rooks & b_occ, board.queens & b_occ))
+    return (w_key ^ b_key) & 0xFFF
+
+
+def _update_nonpawn_corr(turn_idx: int, corr_idx: int, depth: int, diff: int) -> None:
+    target = max(-256, min(256, diff)) * 256
+    weight = min(depth * depth + 2 * depth, 64)
+    old = _nonpawn_corr_hist[turn_idx][corr_idx]
+    value = (old * (256 - weight) + target * weight) // 256
+    _nonpawn_corr_hist[turn_idx][corr_idx] = max(-65536, min(65536, value))
 
 # Local aliases for python-chess bitboard tables (avoids module attr lookup in hot loops)
 _BB_FILES = chess.BB_FILES
@@ -1696,13 +1716,16 @@ class _Searcher:
         turn_idx = int(b.turn)
         raw_eval = 0
         corr_idx = 0
+        nonpawn_corr_idx = 0
         static_eval = INF
         search_eval = INF
         improving = False
         if self.is_standard and not in_check:
             raw_eval = self._eval_cached(key)
             corr_idx = hash((b.pawns & b.occupied_co[True], b.pawns & b.occupied_co[False])) & 0x3FFF
-            static_eval = max(-MATE_THRESHOLD + 1, min(MATE_THRESHOLD - 1, raw_eval + (_corr_hist[turn_idx][corr_idx] >> 8)))
+            nonpawn_corr_idx = _nonpawn_corr_idx(b)
+            correction = (_corr_hist[turn_idx][corr_idx] + _nonpawn_corr_hist[turn_idx][nonpawn_corr_idx]) >> 8
+            static_eval = max(-MATE_THRESHOLD + 1, min(MATE_THRESHOLD - 1, raw_eval + correction))
             search_eval = static_eval
             if tt_hit_flag != 0 and abs(tt_hit_val) < MATE_THRESHOLD:
                 if (
@@ -1787,7 +1810,9 @@ class _Searcher:
                     if prev_move is not None:
                         self.countermoves[prev_move.from_square][prev_move.to_square] = tt_move
                 if self.is_standard and not in_check and tt_quiet and abs(score) < MATE_THRESHOLD and score > raw_eval:
-                    _update_corr(turn_idx, corr_idx, depth, score - raw_eval)
+                    diff = score - raw_eval
+                    _update_corr(turn_idx, corr_idx, depth, diff // 2)
+                    _update_nonpawn_corr(turn_idx, nonpawn_corr_idx, depth, diff - diff // 2)
                 _tt_store(key, depth, TT_LOWER, score, tt_move, ply)
                 return score
             if score > alpha:
@@ -1925,7 +1950,9 @@ class _Searcher:
                 or (flag == TT_UPPER and best_score < raw_eval)
             )
         ):
-            _update_corr(turn_idx, corr_idx, depth, best_score - raw_eval)
+            diff = best_score - raw_eval
+            _update_corr(turn_idx, corr_idx, depth, diff // 2)
+            _update_nonpawn_corr(turn_idx, nonpawn_corr_idx, depth, diff - diff // 2)
         _tt_store(key, depth, flag, best_score, best_move if flag != TT_UPPER else None, ply)
         return best_score
 
