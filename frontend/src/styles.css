@@ -113,6 +113,10 @@ button:disabled { cursor: not-allowed; opacity: .45; }
 .eyebrow { color: #82928b; font-size: 9px; font-weight: 750; letter-spacing: .14em; }
 .setup-dot { width: 8px; height: 8px; }
 .field-label { display: flex; justify-content: space-between; margin: 12px 1px 5px; color: #aebbb4; font-size: 10px; font-weight: 700; letter-spacing: .06em; text-transform: uppercase; }
+.variant-label-row { display: flex; align-items: center; justify-content: space-between; margin: 12px 1px 5px; }
+.variant-label-row .field-label { margin: 0; }
+.rules-trigger { padding: 2px 0; border: 0; background: transparent; color: var(--sage); font-size: 10px; cursor: pointer; }
+.rules-trigger:hover { color: var(--warm); text-decoration: underline; }
 .field-label span, .helper-copy { color: #7f8d87; font-weight: 400; text-transform: none; letter-spacing: 0; }
 select, input[type="number"] { width: 100%; min-height: 39px; border: 1px solid #374345; border-radius: 8px; background: #111719; color: var(--ink); padding: 0 10px; font-size: 12px; }
 select { cursor: pointer; }
@@ -134,6 +138,9 @@ select { cursor: pointer; }
 .new-game span { font-size: 17px; }
 .control-row { display: grid; grid-template-columns: 1fr 1fr; gap: 7px; margin-top: 8px; }
 .control-row .secondary-button { padding: 8px 5px; font-size: 10px; }
+.resign-button, .resign-confirm { min-height: 36px; border: 1px solid #704640; border-radius: 8px; background: #2a1e1d; color: #e9aaa1; cursor: pointer; }
+.resign-button { width: 100%; margin-top: 8px; font-size: 11px; }
+.resign-button:hover:not(:disabled), .resign-confirm:hover { border-color: #b76d60; background: #382422; }
 .telemetry-panel { padding-top: 12px; padding-bottom: 12px; }
 .small-heading { margin-bottom: 10px; }
 .small-heading h2 { display: flex; align-items: center; gap: 7px; font-size: 13px; }
@@ -169,7 +176,17 @@ select { cursor: pointer; }
 .game-over-card p { margin: 0 0 14px; color: var(--muted); font-size: 11px; text-transform: capitalize; }
 .game-over-card > div { display: flex; gap: 8px; justify-content: center; }
 .game-over-card button { flex: 1; padding-inline: 8px; }
-.dialog-backdrop { position: fixed; inset: 0; z-index: 40; display: grid; place-items: center; background: #050807bb; }
+.dialog-backdrop { position: fixed; inset: 0; z-index: 40; display: grid; place-items: center; overflow-y: auto; padding: 18px; background: #050807bb; }
+.help-dialog { width: min(92vw, 520px); max-height: min(88dvh, 720px); overflow-y: auto; padding: 22px; border: 1px solid #52625a; border-radius: 14px; background: #202729; box-shadow: 0 20px 70px #0009; }
+.help-heading { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 18px; }
+.help-heading h2, .resign-dialog h2 { margin: 4px 0 0; font-size: 22px; }
+.help-dialog h3 { margin: 17px 0 4px; color: var(--sage); font-size: 11px; letter-spacing: .08em; text-transform: uppercase; }
+.help-dialog p { margin: 0; color: #c5ceca; font-size: 13px; line-height: 1.65; }
+.help-close { width: 100%; margin-top: 22px; }
+.resign-dialog { width: min(92vw, 390px); }
+.resign-dialog > p { margin-top: 10px; }
+.dialog-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 22px; }
+.dialog-actions button { padding: 8px 12px; font-size: 11px; }
 .promotion-dialog { width: min(92vw, 340px); padding: 18px; border: 1px solid #52625a; border-radius: 13px; background: #202729; box-shadow: 0 20px 70px #0009; }
 .promotion-dialog p { margin: 0 0 12px; font-weight: 700; }
 .promotion-options { display: grid; grid-template-columns: repeat(4, 1fr); gap: 8px; }

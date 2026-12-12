@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import pieceSetUrl from "./assets/pieces/staunton.svg?url";
 import { fetchState, requestBotMove, submitMove } from "./api";
 import { ChessBoard } from "./components/ChessBoard";
+import { VARIANT_RULES } from "./variantRules";
 import type { GameRequest, GameState, LegalMove, PieceCode, Side, Variant } from "./types";
 
 const VARIANTS: { value: Variant; label: string }[] = [
@@ -104,11 +105,16 @@ export function App() {
   const [lastThink, setLastThink] = useState<number | null>(null);
   const [error, setError] = useState("");
   const [toast, setToast] = useState("");
+  const [showRules, setShowRules] = useState(false);
+  const [confirmResign, setConfirmResign] = useState(false);
+  const [resignedBy, setResignedBy] = useState<Side | null>(null);
   const inFlight = useRef(false);
   const requestKey = useRef("");
   const audio = useRef<AudioContext | null>(null);
   const game = reviewGame ?? liveGame ?? EMPTY_STATE;
   const isReviewing = reviewPly !== null;
+  const endedByResignation = resignedBy !== null && !isReviewing;
+  const finalResult = endedByResignation ? (resignedBy === "white" ? "0-1" : "1-0") : game.result;
   const playerSide: Side = mode === "black" ? "black" : "white";
   const botTurn = mode === "bot" || (!!liveGame && liveGame.turn !== playerSide);
   const currentPly = reviewPly ?? request?.moves.length ?? 0;
@@ -135,6 +141,7 @@ export function App() {
 
   const startGame = useCallback(async (nextVariant = variant, pid = positionId) => {
     setError(""); setThinking(false); setLastThink(null); setReviewPly(null); setReviewGame(null); setSelectedDrop(null);
+    setResignedBy(null); setConfirmResign(false);
     const next: GameRequest = { variant: nextVariant, start_fen: null, moves: [], position_id: nextVariant === "chess960" ? pid : null };
     requestKey.current = JSON.stringify(next);
     setRequest(next);
@@ -158,7 +165,7 @@ export function App() {
   useEffect(() => { void startGame("chess960", 518); /* one initial position */ }, []);
 
   const playHumanMove = useCallback(async (move: LegalMove) => {
-    if (!request || !liveGame || inFlight.current || isReviewing || liveGame.game_over || liveGame.turn !== playerSide) return;
+    if (!request || !liveGame || inFlight.current || isReviewing || resignedBy || liveGame.game_over || liveGame.turn !== playerSide) return;
     inFlight.current = true; setThinking(true); setError(""); setSelectedDrop(null);
     try {
       const nextState = await submitMove(request, move);
@@ -170,10 +177,10 @@ export function App() {
     } catch (e) {
       setError(e instanceof Error ? e.message : "Move failed");
     } finally { inFlight.current = false; setThinking(false); }
-  }, [isReviewing, liveGame, playerSide, request, sound]);
+  }, [isReviewing, liveGame, playerSide, request, resignedBy, sound]);
 
   useEffect(() => {
-    if (!request || !liveGame || liveGame.game_over || !botTurn || inFlight.current) return;
+    if (!request || !liveGame || liveGame.game_over || resignedBy || !botTurn || inFlight.current) return;
     const capturedKey = JSON.stringify(request);
     const timer = window.setTimeout(async () => {
       if (inFlight.current || requestKey.current !== capturedKey) return;
@@ -192,7 +199,7 @@ export function App() {
       } finally { inFlight.current = false; setThinking(false); }
     }, mode === "bot" ? 200 : 100);
     return () => window.clearTimeout(timer);
-  }, [botTurn, liveGame, mode, request, sound, timeLimit]);
+  }, [botTurn, liveGame, mode, request, resignedBy, sound, timeLimit]);
 
   const seek = useCallback(async (ply: number) => {
     if (!request) return;
@@ -227,7 +234,11 @@ export function App() {
 
   const copy = async (format: "fen" | "pgn") => {
     if (!liveGame) return;
-    const value = format === "fen" ? game.fen : liveGame.pgn;
+    const result = resignedBy === "white" ? "0-1" : "1-0";
+    const pgn = resignedBy
+      ? liveGame.pgn.replace('[Result "*"]', `[Result "${result}"]`).replace(/\*$/, result)
+      : liveGame.pgn;
+    const value = format === "fen" ? game.fen : pgn;
     try { await navigator.clipboard.writeText(value); setToast(`${format.toUpperCase()} copied`); window.setTimeout(() => setToast(""), 1800); }
     catch { setError("Clipboard access is unavailable in this browser"); }
   };
@@ -236,15 +247,16 @@ export function App() {
   const sideName = (side: Side) => mode === "bot" ? `Sagax · ${side}` : side === playerSide ? "You" : "Sagax HCE";
   const statusTitle = useMemo(() => {
     if (!liveGame) return "Preparing the board";
-    if (liveGame.game_over) {
-      if (liveGame.termination?.includes("repetition")) return "Threefold repetition";
-      if (liveGame.termination?.includes("checkmate")) return "Checkmate";
-      if (liveGame.termination?.includes("stalemate")) return "Stalemate";
-      return `${variantLabel} · ${liveGame.termination ?? "Game complete"}`;
+    if (endedByResignation) return `${resignedBy === "white" ? "White" : "Black"} resigned`;
+    if (game.game_over) {
+      if (game.termination?.includes("repetition")) return "Threefold repetition";
+      if (game.termination?.includes("checkmate")) return "Checkmate";
+      if (game.termination?.includes("stalemate")) return "Stalemate";
+      return `${variantLabel} · ${game.termination ?? "Game complete"}`;
     }
     if (thinking && botTurn) return "Sagax is thinking";
     return game.in_check ? `${game.turn === "white" ? "White" : "Black"} is in check` : `${game.turn === "white" ? "White" : "Black"} to move`;
-  }, [botTurn, game.in_check, game.turn, liveGame, thinking, variantLabel]);
+  }, [botTurn, endedByResignation, game.game_over, game.in_check, game.result, game.termination, game.turn, liveGame, resignedBy, thinking, variantLabel]);
 
   const currentVariant = VARIANTS.find((item) => item.value === variant) ?? VARIANTS[0]!;
   const whiteCaptured = game.captured_material.by_white;
@@ -272,18 +284,18 @@ export function App() {
           <div className="board-column">
             <PlayerBar side={flipped ? "white" : "black"} name={sideName(flipped ? "white" : "black")} active={game.turn === (flipped ? "white" : "black")} captured={flipped ? whiteCaptured : blackCaptured} checks={game.remaining_checks?.[flipped ? "white" : "black"] ?? null} />
             {game.pockets && <PocketTray side={flipped ? "black" : "white"} counts={game.pockets[flipped ? "black" : "white"]} selected={selectedDrop} disabled={!liveGame || isReviewing || game.turn !== playerSide || thinking} onSelect={(piece) => setSelectedDrop(selectedDrop === piece ? null : piece)} />}
-            {liveGame ? <ChessBoard game={game} side={playerSide} flipped={flipped} disabled={!liveGame || isReviewing || thinking || mode === "bot"} dropPiece={selectedDrop} onDropPiece={setSelectedDrop} onMove={(move) => void playHumanMove(move)} /> : <div className="board-placeholder">Setting up a legal position…</div>}
+            {liveGame ? <ChessBoard game={game} side={playerSide} flipped={flipped} disabled={!liveGame || isReviewing || thinking || !!resignedBy || mode === "bot"} dropPiece={selectedDrop} onDropPiece={setSelectedDrop} onMove={(move) => void playHumanMove(move)} /> : <div className="board-placeholder">Setting up a legal position…</div>}
             {game.pockets && <PocketTray side={flipped ? "white" : "black"} counts={game.pockets[flipped ? "white" : "black"]} selected={selectedDrop} disabled={!liveGame || isReviewing || game.turn !== playerSide || thinking} onSelect={(piece) => setSelectedDrop(selectedDrop === piece ? null : piece)} />}
             <PlayerBar side={flipped ? "black" : "white"} name={sideName(flipped ? "black" : "white")} active={game.turn === (flipped ? "black" : "white")} captured={flipped ? blackCaptured : whiteCaptured} checks={game.remaining_checks?.[flipped ? "black" : "white"] ?? null} />
-            <div className={`turn-banner ${game.game_over ? "over" : game.in_check ? "check" : ""}`}><strong>{statusTitle}</strong><span>{game.game_over ? `${game.result} · ${game.termination ?? "finished"}` : `${game.ply} ply${isReviewing ? ` · reviewing ${currentPly}` : ""}`}</span></div>
-            {liveGame?.game_over && !isReviewing && <div className="game-over-overlay"><div className="game-over-card"><span>GAME COMPLETE</span><h2>{shortResult(liveGame.result)}</h2><p>{liveGame.termination ?? "Finished"} · {liveGame.san_history.length} plies</p><div><button type="button" className="primary-button" onClick={rematch}>Rematch</button><button type="button" className="secondary-button" onClick={() => void seek(0)}>Review board</button></div></div></div>}
+            <div className={`turn-banner ${game.game_over || endedByResignation ? "over" : game.in_check ? "check" : ""}`}><strong>{statusTitle}</strong><span>{endedByResignation ? `${finalResult} · resignation` : game.game_over ? `${game.result} · ${game.termination ?? "finished"}` : `${game.ply} ply${isReviewing ? ` · reviewing ${currentPly}` : ""}`}</span></div>
+            {((liveGame?.game_over && !isReviewing) || endedByResignation) && <div className="game-over-overlay"><div className="game-over-card"><span>GAME COMPLETE</span><h2>{shortResult(finalResult)}</h2><p>{endedByResignation ? "Resignation" : game.termination ?? "Finished"} · {liveGame?.san_history.length ?? 0} plies</p><div><button type="button" className="primary-button" onClick={rematch}>Rematch</button><button type="button" className="secondary-button" onClick={() => void seek(0)}>Review board</button></div></div></div>}
           </div>
         </section>
 
         <aside className="side-panel">
           <section className="panel setup-panel">
             <div className="panel-heading"><div><span className="eyebrow">PLAY A GAME</span><h1>Match setup</h1></div><span className="setup-dot" /></div>
-            <label className="field-label" htmlFor="variant-select">Variant</label>
+            <div className="variant-label-row"><label className="field-label" htmlFor="variant-select">Variant</label><button type="button" className="rules-trigger" onClick={() => setShowRules(true)}>How to play</button></div>
             <select id="variant-select" value={variant} onChange={(event) => setVariant(event.target.value as Variant)}>
               {VARIANTS.map((item) => <option value={item.value} key={item.value}>{item.label}</option>)}
             </select>
@@ -294,7 +306,8 @@ export function App() {
             </div>
             <div className="field-block"><span className="field-label">Bot time</span><div className="clock-pills">{CLOCKS.map((clock) => <button type="button" key={clock.value} className={timeLimit === clock.value ? "clock-active" : ""} onClick={() => setTimeLimit(clock.value)}><strong>{clock.label}</strong><small>{clock.hint}</small></button>)}</div></div>
             <button type="button" className="primary-button new-game" onClick={() => void startGame()} disabled={thinking}>New game <span>↗</span></button>
-            <div className="control-row"><button type="button" className="secondary-button" onClick={() => void undoPair()} disabled={!request?.moves.length || thinking}>Undo pair</button><button type="button" className="secondary-button" onClick={() => setFlipped((value) => !value)}>Flip board</button></div>
+            <div className="control-row"><button type="button" className="secondary-button" onClick={() => void undoPair()} disabled={!request?.moves.length || thinking || !!resignedBy}>Undo pair</button><button type="button" className="secondary-button" onClick={() => setFlipped((value) => !value)}>Flip board</button></div>
+            <button type="button" className="resign-button" onClick={() => setConfirmResign(true)} disabled={!liveGame || !!resignedBy || liveGame.game_over || thinking || isReviewing || mode === "bot"}>Resign game</button>
           </section>
 
           <section className="panel telemetry-panel">
@@ -311,6 +324,8 @@ export function App() {
           </section>
         </aside>
       </main>
+      {showRules && <div className="dialog-backdrop" role="presentation" onClick={() => setShowRules(false)}><section className="help-dialog" role="dialog" aria-modal="true" aria-labelledby="rules-title" onClick={(event) => event.stopPropagation()}><div className="help-heading"><div><span className="eyebrow">QUICK RULEBOOK</span><h2 id="rules-title">{currentVariant.label}</h2></div><button type="button" className="icon-button" aria-label="Close rules" onClick={() => setShowRules(false)}>✕</button></div><h3>Goal</h3><p>{VARIANT_RULES[variant].goal}</p><h3>How it works</h3><p>{VARIANT_RULES[variant].rules}</p><h3>How to play</h3><p>{VARIANT_RULES[variant].tip}</p><button type="button" className="primary-button help-close" onClick={() => setShowRules(false)}>Got it</button></section></div>}
+      {confirmResign && <div className="dialog-backdrop" role="presentation" onClick={() => setConfirmResign(false)}><section className="help-dialog resign-dialog" role="dialog" aria-modal="true" aria-labelledby="resign-title" onClick={(event) => event.stopPropagation()}><span className="eyebrow">END THIS GAME</span><h2 id="resign-title">Resign?</h2><p>{playerSide === "white" ? "White" : "Black"} will forfeit the current game.</p><div className="dialog-actions"><button type="button" className="secondary-button" onClick={() => setConfirmResign(false)}>Keep playing</button><button type="button" className="resign-confirm" onClick={() => { setResignedBy(playerSide); setConfirmResign(false); setSelectedDrop(null); }}>Resign game</button></div></section></div>}
       <footer className="footer"><span>SAGAX · PURE HCE</span><span>Stateless game replay · Chess960 &amp; variants</span></footer>
     </div>
   );
