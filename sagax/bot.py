@@ -1,5 +1,5 @@
 """
-Sagax (Draft 15) - Pure HCE Chess960 Engine for Chessbot League 2026 (IIT Bombay Quant Club)
+Sagax (Draft 16) - Pure HCE Chess960 Engine for Chessbot League 2026 (IIT Bombay Quant Club)
 
 Single-file Python 3.11 engine built strictly on python-chess rules
 (legal_moves, push, pop, outcome, is_repetition, is_fifty_moves).
@@ -20,7 +20,7 @@ Architecture overview:
   7. Quiescence Search: TT Probe/Store (qs_ply <= 2), Stand-pat, Pseudo-legal
      delta/SEE filtering before legality checks, plus to_mask-filtered
      1st-ply safe quiet checks.
-  8. Pure Handcrafted Evaluation (no NNUE/weights): Draft 9.5 Texel-tuned Material+PST,
+  8. Pure Handcrafted Evaluation (no learned model): handcrafted Material+PST,
      Pawn-King Hash, Rule of the Square & Mop-Up, Tarrasch Rooks, EG passer proximity,
      Chess960 king-ring attacks, safe mobility, threats, OCB scaling.
   9. Draft 14 fixed-margin clock with scaled 180-ply move_stack replay overhead.
@@ -553,7 +553,7 @@ def _evaluate_standard(
 ) -> int:
     """
     Bitboard tapered evaluation (MG <-> EG) from side-to-move's perspective.
-    Draft 8 weights, 16,384-entry Pawn-King hash table, Rule of the Square,
+    Handcrafted values, 16,384-entry Pawn-King hash table, Rule of the Square,
     Tarrasch rook-behind-passer, EG king proximity, Chess960 king-ring danger,
     opposite-colored bishop draw scaling, and endgame mop-up.
     """
@@ -1164,6 +1164,11 @@ def _evaluate_variant(board: chess.Board) -> int:
             score += total
         else:
             score -= total
+    # Crazyhouse pieces in hand are material too; they are absent from piece_map().
+    for color, pocket in enumerate(getattr(board, "pockets", ())):
+        sign = 1 if color == board.turn else -1
+        for piece_type in range(chess.PAWN, chess.KING):
+            score += sign * pocket.count(piece_type) * SEE_VALUES[piece_type]
     return score
 
 
