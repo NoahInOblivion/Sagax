@@ -1,18 +1,8 @@
 services:
   - type: web
-    name: sagax-arena
+    name: sagax-chess-arena
     runtime: docker
     dockerfilePath: ./Dockerfile
     plan: free
-    healthCheckPath: /health
-    envVars:
-      - key: SAGAX_HOST
-        value: 0.0.0.0
-      - key: SAGAX_WORKERS
-        value: "1"
-      - key: SAGAX_ADMIN_TOKEN
-        generateValue: true
-      - key: SAGAX_SESSION_SECRET
-        generateValue: true
-      - key: DATABASE_URL
-        sync: false
+    healthCheckPath: /api/health
+    autoDeploy: true

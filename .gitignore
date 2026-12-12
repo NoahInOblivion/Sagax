@@ -2,8 +2,12 @@
 .venv/
 venv/
 __pycache__/
+**/__pycache__/
+.pytest_cache/
+**/.pytest_cache/
 *.py[cod]
 *$py.class
+node_modules/
 
 # Local Stockfish binaries (never committed or submitted)
 .bin/
@@ -15,12 +19,21 @@ data/
 
 # Frontend dependencies
 web/frontend/node_modules/
+frontend/node_modules/
+frontend/dist/
 
 # Generated datasets, build archives & game logs
 *.zip
 *.npz
 *.pgn
 *.log
+*.tsv
+*.plain
+*.binpack
+*.tmp
+*_shards/
+/sagax_nnue_v3_artifacts/
+/tools/texel_hce_shards/
 tools/tuned_weights*.json
 
 # OS / Editor
